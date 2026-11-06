@@ -87,6 +87,10 @@ type StateDB struct {
 	stateObjectsPending  map[common.Address]struct{}            // State objects finalized but not yet written to the trie
 	stateObjectsDirty    map[common.Address]struct{}            // State objects modified in the current execution
 	stateObjectsDestruct map[common.Address]*types.StateAccount // State objects destructed in the block along with its previous value
+	// resurrectionsNotified tracks destruct-then-resurrect notifications
+	// already delivered to the trie this block (IntermediateRoot runs more
+	// than once), so a generation-keyed backend bumps at most once.
+	resurrectionsNotified map[common.Address]struct{}
 
 	// DB error.
 	// State objects are used by the consensus core and VM which are
@@ -735,12 +739,15 @@ func (s *StateDB) Copy() *StateDB {
 		stateObjectsPending:  make(map[common.Address]struct{}, len(s.stateObjectsPending)),
 		stateObjectsDirty:    make(map[common.Address]struct{}, len(s.journal.dirties)),
 		stateObjectsDestruct: maps.Clone(s.stateObjectsDestruct),
-		refund:               s.refund,
-		logs:                 make(map[common.Hash][]*types.Log, len(s.logs)),
-		logSize:              s.logSize,
-		preimages:            maps.Clone(s.preimages),
-		journal:              newJournal(),
-		hasher:               crypto.NewKeccakState(),
+		// Carried so a copy neither re-fires nor forgets a resurrection
+		// notification already delivered to the trie it inherited.
+		resurrectionsNotified: maps.Clone(s.resurrectionsNotified),
+		refund:                s.refund,
+		logs:                  make(map[common.Hash][]*types.Log, len(s.logs)),
+		logSize:               s.logSize,
+		preimages:             maps.Clone(s.preimages),
+		journal:               newJournal(),
+		hasher:                crypto.NewKeccakState(),
 
 		// In order for the block producer to be able to use and make additions
 		// to the snapshot tree, we need to copy that as well. Otherwise, any
@@ -900,6 +907,53 @@ func (s *StateDB) FinaliseHelper(deleteEmptyObjects bool, withPrefech bool) {
 	s.clearJournalAndRefund()
 }
 
+// destructNotifier is implemented by tries whose backend must be told about
+// an account destruction that is followed by a re-creation in the same block.
+// Implementations must treat the call as "this account's prior storage is
+// gone" (see the QMDB adapter's generation keying).
+//
+// The method is deliberately NOT DeleteAccount: every state.Trie declares
+// that (see Trie in database.go), so gating on it would fire this hook for
+// the MPT and Firewood backends too and change their committed writes.
+type destructNotifier interface {
+	NotifyResurrection(common.Address) error
+}
+
+// notifyResurrections calls NotifyResurrection on the account trie for every
+// account destroyed and re-created within this block, exactly once per
+// destruct event. IntermediateRoot runs twice per block (validation, then
+// commit), so repeated calls must not re-fire; the dedup set is keyed on this
+// StateDB, cloned by Copy and cleared by Commit.
+func (s *StateDB) notifyResurrections() {
+	if len(s.stateObjectsDestruct) == 0 {
+		return
+	}
+	notifier, ok := s.trie.(destructNotifier)
+	if !ok {
+		return
+	}
+	for addr, prev := range s.stateObjectsDestruct {
+		if prev == nil {
+			continue // never existed before: nothing to clear
+		}
+		obj := s.stateObjects[addr]
+		if obj == nil || obj.deleted {
+			continue // plain destruct: deleteStateObject handles it
+		}
+		if s.resurrectionsNotified == nil {
+			s.resurrectionsNotified = make(map[common.Address]struct{})
+		}
+		if _, done := s.resurrectionsNotified[addr]; done {
+			continue
+		}
+		if err := notifier.NotifyResurrection(addr); err != nil {
+			s.SetError(fmt.Errorf("notifying resurrection of %x: %w", addr, err))
+			continue
+		}
+		s.resurrectionsNotified[addr] = struct{}{}
+	}
+}
+
 // IntermediateRoot computes the current root hash of the state trie.
 // It is called in between transactions to get the root hash that
 // goes into transaction receipts.
@@ -921,6 +975,15 @@ func (s *StateDB) IntermediateRoot(deleteEmptyObjects bool) common.Hash {
 			s.prefetcher = nil
 		}()
 	}
+	// Backends that key storage by an account generation (rather than by an
+	// iterable trie prefix) need to learn about destruct-then-resurrect
+	// within a block: statedb otherwise never calls DeleteAccount for that
+	// case (deleteStateObject runs only for destruct-without-resurrect), so
+	// the resurrected account would inherit its predecessor's storage. The
+	// notification must precede the update loops below, because those stage
+	// the resurrected writes and the backends' op lists are order-sensitive.
+	s.notifyResurrections()
+
 	// Although naively it makes sense to retrieve the account trie and then do
 	// the contract storage and account updates sequentially, that short circuits
 	// the account prefetcher. Instead, let's process all the storage updates
@@ -1329,6 +1392,9 @@ func (s *StateDB) Commit(block uint64, deleteEmptyObjects bool, opts ...statecon
 	s.storagesOrigin = make(map[common.Address]map[common.Hash][]byte)
 	s.stateObjectsDirty = make(map[common.Address]struct{})
 	s.stateObjectsDestruct = make(map[common.Address]*types.StateAccount)
+	// Cleared with the destruct set it mirrors: the next block starts with no
+	// resurrection notifications delivered.
+	s.resurrectionsNotified = nil
 	return root, nil
 }
 
