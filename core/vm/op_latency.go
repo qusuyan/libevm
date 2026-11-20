@@ -17,6 +17,7 @@
 package vm
 
 import (
+	"math"
 	"math/big"
 	"math/bits"
 	"sort"
@@ -208,9 +209,10 @@ type OpLatencyStat struct {
 	Count uint64
 	// Mean is the average latency in nanoseconds.
 	Mean float64
-	// Variance is the unbiased sample variance of the latency in nanoseconds
-	// squared. It is zero when Count is 1.
-	Variance float64
+	// StdDev is the sample standard deviation of the latency in nanoseconds:
+	// the square root of the unbiased sample variance. It is zero when Count
+	// is 1.
+	StdDev float64
 }
 
 // OpLatencyStats returns the latency summary recorded so far, ordered by
@@ -237,11 +239,11 @@ func OpLatencyStats() []OpLatencyStat {
 	out := make([]OpLatencyStat, 0, len(merged))
 	for k, m := range merged {
 		out = append(out, OpLatencyStat{
-			Op:       k.op,
-			Gas:      k.gas,
-			Count:    m.count,
-			Mean:     m.mean(),
-			Variance: m.variance(),
+			Op:     k.op,
+			Gas:    k.gas,
+			Count:  m.count,
+			Mean:   m.mean(),
+			StdDev: math.Sqrt(m.variance()),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -266,12 +268,23 @@ func ResetOpLatencyStats() {
 // clock used for profiling. Every recorded latency includes approximately this
 // much measurement overhead, which dominates the cheapest opcodes; subtract it
 // from the reported means to estimate the true cost. It does not affect the
-// variance beyond the clock's own jitter.
+// standard deviation beyond the clock's own jitter.
+//
+// The measurement takes about 100ms. It reports the fastest of many batches of
+// reads, because a single short burst on a core that has been idle is several
+// times slower than the reads made from a busy interpreter loop.
 func OpLatencyClockOverhead() float64 {
-	const reads = 1 << 16
-	start := nanotime()
-	for i := 0; i < reads; i++ {
-		nanotime()
+	const (
+		batch  = 1 << 12
+		budget = 100_000_000 // nanoseconds
+	)
+	best := math.MaxFloat64
+	for begin := nanotime(); nanotime()-begin < budget; {
+		start := nanotime()
+		for i := 0; i < batch; i++ {
+			nanotime()
+		}
+		best = min(best, float64(nanotime()-start)/(batch+1))
 	}
-	return float64(nanotime()-start) / (reads + 1)
+	return best
 }

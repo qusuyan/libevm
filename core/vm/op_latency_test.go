@@ -211,8 +211,8 @@ func TestOpLatencyProfiling(t *testing.T) {
 
 	for k, s := range stats {
 		require.Greaterf(t, s.Mean, 0.0, "mean of %v", k.op)
-		require.GreaterOrEqualf(t, s.Variance, 0.0, "variance of %v", k.op)
-		require.Falsef(t, math.IsNaN(s.Variance) || math.IsInf(s.Variance, 0), "variance of %v", k.op)
+		require.GreaterOrEqualf(t, s.StdDev, 0.0, "standard deviation of %v", k.op)
+		require.Falsef(t, math.IsNaN(s.StdDev) || math.IsInf(s.StdDev, 0), "standard deviation of %v", k.op)
 	}
 
 	// The CALL's latency must exclude the time spent running the callee, which
