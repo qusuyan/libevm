@@ -52,6 +52,10 @@ type EVMInterpreter struct {
 
 	readOnly   bool   // Whether to throw on stateful modifications
 	returnData []byte // Last CALL's return data for subsequent reuse
+
+	// Per-instruction latency profiling; see op_latency.go.
+	opLatency           *opLatencyCollector // Non-nil only while a profiled top-level call is running
+	opLatencyChildNanos int64               // Time spent in call frames nested under the current instruction
 }
 
 // NewEVMInterpreter returns a new instance of the Interpreter.
@@ -168,11 +172,38 @@ func (in *EVMInterpreter) Run(contract *Contract, input []byte, readOnly bool) (
 			}
 		}()
 	}
+	// Per-instruction latency profiling. The outermost frame takes a collector
+	// and shares it with the call frames nested under it.
+	var (
+		prof     = in.opLatency // nil unless this call is being profiled
+		profRoot bool           // whether this frame took the collector
+		opStart  int64          // start time of the current instruction
+		opGas    uint64         // gas charged for the current instruction
+	)
+	if prof == nil && opLatency.enabled.Load() {
+		prof, profRoot = acquireOpLatencyCollector(), true
+		in.opLatency = prof
+	}
+	if prof != nil {
+		outerChildNanos, frameStart := in.opLatencyChildNanos, nanotime()
+		defer func() {
+			// Tell the calling instruction how long this frame ran for, so that
+			// it can report its latency exclusive of nested frames.
+			in.opLatencyChildNanos = outerChildNanos + nanotime() - frameStart
+			if profRoot {
+				in.opLatency = nil
+				releaseOpLatencyCollector(prof)
+			}
+		}()
+	}
 	// The Interpreter main run loop (contextual). This loop runs until either an
 	// explicit STOP, RETURN or SELFDESTRUCT is executed, an error occurred during
 	// the execution of one of the operations or until the done flag is set by the
 	// parent context.
 	for {
+		if prof != nil {
+			opStart = nanotime()
+		}
 		in.evm.forwardedCallGas = 0
 		if debug {
 			// Capture pre-execution values for tracing.
@@ -240,8 +271,17 @@ func (in *EVMInterpreter) Run(contract *Contract, input []byte, readOnly bool) (
 			in.evm.Config.Tracer.CaptureState(pc, op, gasCopy, cost, callContext, in.returnData, in.evm.depth, err)
 			logged = true
 		}
+		if prof != nil {
+			// Gas forwarded to a callee is not consumed by this instruction. It
+			// has to be read now as nested frames overwrite it.
+			opGas = cost - in.evm.forwardedCallGas
+			in.opLatencyChildNanos = 0
+		}
 		// execute the operation
 		res, err = operation.execute(&pc, in, callContext)
+		if prof != nil {
+			prof.record(op, opGas, nanotime()-opStart-in.opLatencyChildNanos)
+		}
 		if err != nil {
 			break
 		}
