@@ -220,6 +220,14 @@ func (in *EVMInterpreter) Run(contract *Contract, input []byte, readOnly bool) (
 					return nil, ErrOutOfGas
 				}
 				in.evm.ConsumeTopLevelGas(dynamicCost - forwarded)
+			} else if in.evm.deferSStoreGas && op == SSTORE {
+				// The contract pays for the SSTORE in full, but the scheduler
+				// clock advances only as it would for an SLOAD of the same slot;
+				// the rest is deferred. See [EVM.DeferSStoreGas].
+				if err != nil || !contract.TransferGas(dynamicCost) {
+					return nil, ErrOutOfGas
+				}
+				in.evm.chargeDeferredSStoreGas(dynamicCost)
 			} else if AlignSchedulerGasWithExecutionTime && operation.executionWriteOp {
 				if err != nil || !contract.TransferGas(dynamicCost) {
 					return nil, ErrOutOfGas

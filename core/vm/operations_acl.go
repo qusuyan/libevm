@@ -49,6 +49,10 @@ func makeGasSStoreFunc(clearingRefund uint64) gasFunc {
 				panic("impossible case: address was not present in access list during sstore op")
 			}
 		}
+		// Reported for deferred SSTORE gas accounting; see [EVM.DeferSStoreGas].
+		// Set whether or not the slot was cold so that it never describes an
+		// earlier SSTORE.
+		evm.sstoreColdAccessGas = cost
 		value := common.Hash(y.Bytes32())
 
 		if current == value { // noop (1)
