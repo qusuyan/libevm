@@ -366,16 +366,19 @@ func TestSplitGasCostPreBerlinSStore(t *testing.T) {
 		return &c
 	}
 	for name, tc := range map[string]struct {
-		config *params.ChainConfig
-		setGas uint64 // price of setting an empty slot on this fork
+		config   *params.ChainConfig
+		setGas   uint64 // price of setting an empty slot on this fork
+		istanbul bool   // whether the fork is Istanbul, not Petersburg
 	}{
 		"Istanbul": {
-			config: preBerlin(func(*params.ChainConfig) {}),
-			setGas: params.SstoreSetGasEIP2200,
+			config:   preBerlin(func(*params.ChainConfig) {}),
+			setGas:   params.SstoreSetGasEIP2200,
+			istanbul: true,
 		},
 		"Petersburg": {
-			config: preBerlin(func(c *params.ChainConfig) { c.IstanbulBlock, c.MuirGlacierBlock = nil, nil }),
-			setGas: params.SstoreSetGas,
+			config:   preBerlin(func(c *params.ChainConfig) { c.IstanbulBlock, c.MuirGlacierBlock = nil, nil }),
+			setGas:   params.SstoreSetGas,
+			istanbul: false,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -384,6 +387,9 @@ func TestSplitGasCostPreBerlinSStore(t *testing.T) {
 				statedb, base, caller, contractAddr := newTestEVMWithCode(t, code, nil)
 				evm := NewEVM(base.Context, TxContext{}, statedb, tc.config, Config{})
 				require.False(t, evm.chainRules.IsBerlin)
+				// Both forks charge the same to set a slot, so pin which SSTORE gas
+				// function runs: gasSStoreEIP2200 on Istanbul, gasSStore before it.
+				require.Equal(t, tc.istanbul, evm.chainRules.IsIstanbul)
 				if deferral {
 					evm.SplitGasCost()
 				}
