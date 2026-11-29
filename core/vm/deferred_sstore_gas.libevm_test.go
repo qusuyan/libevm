@@ -80,7 +80,7 @@ func runDeferredSStoreCallWithInput(t *testing.T, evm *EVM, caller, contractAddr
 }
 
 // newDeferredSStoreTestEVM returns an EVM for a contract with the given code,
-// with deferred SSTORE gas accounting enabled if deferral is true.
+// with gas cost splitting (see [EVM.SplitGasCost]) enabled if deferral is true.
 func newDeferredSStoreTestEVM(t *testing.T, code []byte, deferral bool) (*EVM, common.Address, common.Address) {
 	t.Helper()
 	statedb, evm, caller, contractAddr := newTestEVMWithCode(t, code, nil)
@@ -88,12 +88,12 @@ func newDeferredSStoreTestEVM(t *testing.T, code []byte, deferral bool) (*EVM, c
 	statedb.AddAddressToAccessList(caller)
 	statedb.AddAddressToAccessList(contractAddr)
 	if deferral {
-		evm.DeferSStoreGas()
+		evm.SplitGasCost()
 	}
 	return evm, caller, contractAddr
 }
 
-func TestDeferSStoreGasIsOffByDefault(t *testing.T) {
+func TestSplitGasCostIsOffByDefault(t *testing.T) {
 	evm, caller, contractAddr := newDeferredSStoreTestEVM(t, append(testSStoreCode, testStop), false)
 
 	run := runDeferredSStoreCall(t, evm, caller, contractAddr, 100_000)
@@ -104,7 +104,7 @@ func TestDeferSStoreGasIsOffByDefault(t *testing.T) {
 	require.Zero(t, evm.DeferredTopLevelGas())
 }
 
-func TestDeferSStoreGasSplitsSStoreGas(t *testing.T) {
+func TestSplitGasCostSplitsSStoreGas(t *testing.T) {
 	evm, caller, contractAddr := newDeferredSStoreTestEVM(t, append(testSStoreCode, testStop), true)
 
 	run := runDeferredSStoreCall(t, evm, caller, contractAddr, 100_000)
@@ -117,7 +117,7 @@ func TestDeferSStoreGasSplitsSStoreGas(t *testing.T) {
 // An SSTORE advances the clock as an SLOAD of the same slot would: by the cold
 // access charge if the slot is cold, and by the price of a warm read if it is
 // warm.
-func TestDeferSStoreGasAdvancesClockAsSLoadWould(t *testing.T) {
+func TestSplitGasCostAdvancesClockAsSLoadWould(t *testing.T) {
 	const pop = GasQuickStep
 	for name, tc := range map[string]struct {
 		code         []byte
@@ -171,7 +171,7 @@ func TestDeferSStoreGasAdvancesClockAsSLoadWould(t *testing.T) {
 
 // Deferral must not change what a transaction costs, only how the cost is
 // split between the two counters.
-func TestDeferSStoreGasPreservesConsensusGas(t *testing.T) {
+func TestSplitGasCostPreservesConsensusGas(t *testing.T) {
 	// Two SSTOREs of different prices, a cold SLOAD, and plain opcodes.
 	code := append([]byte{}, testSStoreCode...)
 	code = append(code, testSStoreCode...)                // no-op write of the same value
@@ -193,7 +193,7 @@ func TestDeferSStoreGasPreservesConsensusGas(t *testing.T) {
 	require.Equal(t, otherGas+testSStoreColdSetTopLevelGas+testSStoreNoopGas, got.topLevelGas)
 }
 
-func TestDeferSStoreGasAccumulatesAcrossRunsAndReset(t *testing.T) {
+func TestSplitGasCostAccumulatesAcrossRunsAndReset(t *testing.T) {
 	// PUSH1 1, PUSH1 0, CALLDATALOAD, SSTORE, STOP: sets the slot named by the
 	// input to 1, so that every run can set a slot that is still cold and empty.
 	code := []byte{0x60, 0x01, 0x60, 0x00, 0x35, 0x55, testStop}
@@ -216,7 +216,7 @@ func TestDeferSStoreGasAccumulatesAcrossRunsAndReset(t *testing.T) {
 
 // Gas spent on an SSTORE is not returned when the frame reverts, so it stays
 // deferred.
-func TestDeferSStoreGasSurvivesRevert(t *testing.T) {
+func TestSplitGasCostSurvivesRevert(t *testing.T) {
 	// SSTORE, then PUSH1 0, PUSH1 0, REVERT.
 	code := append(append([]byte{}, testSStoreCode...), 0x60, 0x00, 0x60, 0x00, 0xfd)
 	evm, caller, contractAddr := newDeferredSStoreTestEVM(t, code, true)
@@ -230,7 +230,7 @@ func TestDeferSStoreGasSurvivesRevert(t *testing.T) {
 
 // An SSTORE that is never charged defers nothing: the failing frame burns all
 // of its gas on the scheduler clock, as it does without deferral.
-func TestDeferSStoreGasOutOfGas(t *testing.T) {
+func TestSplitGasCostOutOfGas(t *testing.T) {
 	for name, gasLimit := range map[string]uint64{
 		// Short of the SSTORE's price by the two PUSH1s.
 		"cannot afford the SSTORE": testSStoreColdSetGas,
@@ -252,7 +252,7 @@ func TestDeferSStoreGasOutOfGas(t *testing.T) {
 
 // An SSTORE inside a static call is charged before it is rejected as a write,
 // so it defers its gas like any other, and the totals still add up.
-func TestDeferSStoreGasInStaticCall(t *testing.T) {
+func TestSplitGasCostInStaticCall(t *testing.T) {
 	child := common.HexToAddress("0x1234")
 	childCode := append(append([]byte{}, testSStoreCode...), testStop)
 	// STATICCALL child with 0xffff gas and no arguments or return data.
@@ -275,7 +275,7 @@ func TestDeferSStoreGasInStaticCall(t *testing.T) {
 	require.Equal(t, want.topLevelGas, got.topLevelGas+got.deferredGas)
 }
 
-func TestDeferSStoreGasInNestedCall(t *testing.T) {
+func TestSplitGasCostInNestedCall(t *testing.T) {
 	child := common.HexToAddress("0x1234")
 	childCode := append(append([]byte{}, testSStoreCode...), testStop)
 	// CALL child with 0xffff gas and no value, arguments or return data.
@@ -300,7 +300,7 @@ func TestDeferSStoreGasInNestedCall(t *testing.T) {
 // Deferral replaces the scheduler-accounting charge that
 // AlignSchedulerGasWithExecutionTime selects for SSTORE: the clock advances as
 // deferral says, and never by the SSTORE's scheduler-accounting gas.
-func TestDeferSStoreGasTakesPrecedenceOverSchedulerGasAlignment(t *testing.T) {
+func TestSplitGasCostTakesPrecedenceOverSchedulerGasAlignment(t *testing.T) {
 	withAlignSchedulerGas(t)
 	// A cold set, then a no-op write of the same value, which costs less than
 	// the scheduler-accounting gas that the knob alone would charge for it.
@@ -317,10 +317,11 @@ func TestDeferSStoreGasTakesPrecedenceOverSchedulerGasAlignment(t *testing.T) {
 	require.Equal(t, run.consensusGas, run.topLevelGas+run.deferredGas, "the two counters must add up to the full price whatever the knob says")
 }
 
-// Deferral is for SSTORE only. The other state-write opcodes must keep their
+// Of the state-write opcodes, only SSTORE defers gas (LOGs do too, but they
+// are not state-write opcodes in this sense). The others must keep their
 // accounting, whether or not AlignSchedulerGasWithExecutionTime, which accounts
 // for them specially, is on.
-func TestDeferSStoreGasLeavesOtherWriteOpcodesAlone(t *testing.T) {
+func TestSplitGasCostLeavesOtherWriteOpcodesAlone(t *testing.T) {
 	// SSTORE, then PUSH2 4096, PUSH1 0, PUSH1 0, CREATE, POP, STOP: creates a
 	// contract from 4096 bytes of memory, which are zero and so an init code of
 	// STOPs. Expanding memory for them gives the CREATE dynamic gas of its own,
@@ -352,4 +353,51 @@ func TestDeferSStoreGasLeavesOtherWriteOpcodesAlone(t *testing.T) {
 		const sstoreSchedulerGas = 4 * params.WarmStorageReadCostEIP2929
 		require.Equal(t, want.topLevelGas-sstoreSchedulerGas+testSStoreColdSetTopLevelGas, got.topLevelGas)
 	})
+}
+
+// Before Berlin (EIP-2929) no slot counts as cold, so every SSTORE advances the
+// clock by the price of a warm read and defers the rest. The SSTORE gas
+// functions of those forks report it themselves; this pins that they do.
+func TestSplitGasCostPreBerlinSStore(t *testing.T) {
+	preBerlin := func(mutate func(*params.ChainConfig)) *params.ChainConfig {
+		c := *params.TestChainConfig
+		c.BerlinBlock, c.LondonBlock, c.ArrowGlacierBlock, c.GrayGlacierBlock = nil, nil, nil, nil
+		mutate(&c)
+		return &c
+	}
+	for name, tc := range map[string]struct {
+		config *params.ChainConfig
+		setGas uint64 // price of setting an empty slot on this fork
+	}{
+		"Istanbul": {
+			config: preBerlin(func(*params.ChainConfig) {}),
+			setGas: params.SstoreSetGasEIP2200,
+		},
+		"Petersburg": {
+			config: preBerlin(func(c *params.ChainConfig) { c.IstanbulBlock, c.MuirGlacierBlock = nil, nil }),
+			setGas: params.SstoreSetGas,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			code := append(append([]byte{}, testSStoreCode...), testStop)
+			run := func(deferral bool) deferredSStoreRun {
+				statedb, base, caller, contractAddr := newTestEVMWithCode(t, code, nil)
+				evm := NewEVM(base.Context, TxContext{}, statedb, tc.config, Config{})
+				require.False(t, evm.chainRules.IsBerlin)
+				if deferral {
+					evm.SplitGasCost()
+				}
+				return runDeferredSStoreCall(t, evm, caller, contractAddr, 100_000)
+			}
+			want, got := run(false), run(true)
+			require.NoError(t, want.err)
+			require.NoError(t, got.err)
+
+			require.Equal(t, 2*testPush1Gas+tc.setGas, want.consensusGas)
+			require.Equal(t, want.consensusGas, got.consensusGas, "consensus gas must not depend on deferral")
+			require.Equal(t, 2*testPush1Gas+testWarmAccessGas, got.topLevelGas, "the SSTORE advances the clock by a warm read")
+			require.Equal(t, tc.setGas-testWarmAccessGas, got.deferredGas, "the rest of the SSTORE's gas is deferred")
+			require.Equal(t, want.topLevelGas, got.topLevelGas+got.deferredGas)
+		})
+	}
 }

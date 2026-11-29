@@ -30,7 +30,7 @@ import (
 // state-write opcodes during execution charge schedulerAccountingGas instead
 // of their full dynamic cost, and validation/commit phases meter their own
 // state-access work via the helpers in this package. The exception is SSTORE
-// on an EVM that defers its gas, which is accounted for as [EVM.DeferSStoreGas]
+// on an EVM that defers its gas, which is accounted for as [EVM.SplitGasCost]
 // describes whatever this knob is set to.
 //
 // This variable is intended to be set once at program startup (before any EVM

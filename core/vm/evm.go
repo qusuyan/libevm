@@ -146,21 +146,23 @@ type EVM struct {
 	// to reconcile receipt.GasUsed against TopLevelGasConsumed.
 	valueTransferCallStipendCount uint64
 
-	// deferSStoreGas opts this EVM into deferred SSTORE gas accounting (see
-	// [EVM.DeferSStoreGas]): an SSTORE then advances topLevelGasConsumed as an
-	// SLOAD of the same slot would, and the rest of the gas it charges
-	// accumulates in deferredTopLevelGas instead. Like topLevelGasConsumed, the
-	// deferred total is cumulative across every top-level run and survives
-	// Reset. Unlike it, it is only ever touched by the goroutine that owns the
-	// EVM.
-	deferSStoreGas      bool
+	// splitGasCost opts this EVM into deferred gas accounting (see
+	// [EVM.SplitGasCost]): an opcode whose gas function reports clock gas
+	// (SSTORE and LOG0-LOG4) then advances topLevelGasConsumed by that clock
+	// gas only, and the rest of the gas it charges accumulates in
+	// deferredTopLevelGas instead. Like topLevelGasConsumed, the deferred total
+	// is cumulative across every top-level run and survives Reset. Unlike it,
+	// it is only ever touched by the goroutine that owns the EVM.
+	splitGasCost        bool
 	deferredTopLevelGas uint64
-	// sstoreColdAccessGas is how much of the dynamic gas of the SSTORE being
-	// executed is the EIP-2929 charge for accessing a cold slot: zero if the
-	// slot was warm. The SSTORE gas function reports it here for the
-	// interpreter, as the call gas functions report forwardedCallGas. Gas
-	// functions of forks without EIP-2929 never set it, so it stays zero.
-	sstoreColdAccessGas uint64
+	// clockGas is how much of the dynamic gas of the opcode being executed is
+	// work done during execution, as its gas function reported it with
+	// [EVM.reportClockGas]; hasClockGas says whether it did. The interpreter
+	// clears hasClockGas before every dynamic gas function, so a report never
+	// describes an earlier opcode. Gas functions report it whether or not
+	// deferral is enabled; only the interpreter acts on it.
+	clockGas    uint64
+	hasClockGas bool
 
 	// libevm
 	executionInvalidated error // see [EVM.InvalidateExecution]
