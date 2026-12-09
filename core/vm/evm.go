@@ -506,6 +506,8 @@ func (evm *EVM) createCommon(caller ContractRef, codeAndHash *codeAndHash, gas u
 	contractHash := evm.StateDB.GetCodeHash(address)
 	if evm.StateDB.GetNonce(address) != 0 || (contractHash != (common.Hash{}) && contractHash != types.EmptyCodeHash) {
 		evm.ConsumeTopLevelGas(gas)
+		// The creating instruction is profiled on its own; see op_latency.go.
+		evm.interpreter.opLatencyCollided(gas)
 		return nil, common.Address{}, 0, ErrContractAddressCollision
 	}
 
@@ -565,7 +567,15 @@ func (evm *EVM) createCommon(caller ContractRef, codeAndHash *codeAndHash, gas u
 	if err == nil {
 		createDataGas := uint64(len(ret)) * params.CreateDataGas
 		if contract.UseGas(createDataGas) {
-			evm.StateDB.SetCode(address, ret)
+			if in := evm.interpreter; in.opLatencySideOn() {
+				// Code deposits are profiled on their own; see [opLatencySide].
+				s := in.beginOpLatencySide(opLatencyNow())
+				evm.StateDB.SetCode(address, ret)
+				s.recordCodeDeposit(opLatencyNow(), createDataGas)
+				s.exclude()
+			} else {
+				evm.StateDB.SetCode(address, ret)
+			}
 		} else {
 			err = ErrCodeStoreOutOfGas
 		}

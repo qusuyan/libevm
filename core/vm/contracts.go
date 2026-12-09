@@ -176,6 +176,20 @@ func activePrecompiles(rules params.Rules) []common.Address {
 // - the _remaining_ gas,
 // - any error that occurred
 func (args *evmCallArgs) RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas uint64) (ret []byte, remainingGas uint64, err error) {
+	if args.evm == nil || !args.evm.interpreter.opLatencySideOn() {
+		return args.runPrecompiledContract(p, input, suppliedGas)
+	}
+	// Precompile calls are profiled on their own; see [opLatencySide].
+	s := args.evm.interpreter.beginOpLatencySide(opLatencyNow())
+	ret, remainingGas, err = args.runPrecompiledContract(p, input, suppliedGas)
+	s.recordPrecompile(opLatencyNow(), args.addr, suppliedGas, remainingGas, err)
+	s.exclude()
+	return ret, remainingGas, err
+}
+
+// runPrecompiledContract is [evmCallArgs.RunPrecompiledContract] without the
+// profiling.
+func (args *evmCallArgs) runPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas uint64) ([]byte, uint64, error) {
 	gasCost := p.RequiredGas(input)
 	if suppliedGas < gasCost {
 		if args.evm != nil {

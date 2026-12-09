@@ -143,6 +143,9 @@ func (e *environment) callContract(typ CallType, addr common.Address, input []by
 	switch typ {
 	case Call:
 		ret, returnGas, callErr := e.evm.Call(caller, addr, input, gas, value)
+		// Profiled precompile runs leave out the gas of this call; see
+		// op_latency.go.
+		e.evm.interpreter.opLatencyCalledBack(gas - returnGas)
 		if err := e.refundGas(returnGas); err != nil {
 			return nil, err
 		}
