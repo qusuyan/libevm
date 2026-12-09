@@ -66,6 +66,11 @@ type EVMInterpreter struct {
 	opLatencyRootReads  uint64 // Clock reads that the time outside the interpreter loop includes besides its own, accumulated like opLatencyRootNanos
 	opLatencyRootFrames uint64 // Number of profiled top-level call frames run
 	opLatencyNestedGas  uint64 // Gas consumed by calls back into the EVM since the innermost profiled precompile run or code deposit began
+	// Total time spent applying profiled transactions, and their number, each
+	// of which leaves one more clock read in the sample of a task under way;
+	// see [OpLatencyTask].
+	opLatencyAppliedNanos int64
+	opLatencyAppliedTxs   uint64
 	// Whether the creation that the current instruction made found its address
 	// taken, and the gas it burned; see [EVMInterpreter.opLatencyCollided].
 	opLatencyCollision    bool

@@ -982,6 +982,9 @@ func TestOpLatencySideWork(t *testing.T) {
 		require.ErrorIs(t, err, ErrOutOfGas)
 		require.NoError(t, call(opLatencyCollidingFactory)())
 		tx.End(21_000+5, 5)
+		task := evm.BeginOpLatencyTask()
+		task.End(OpLatencyExecuteTask, 1)
+		require.NotEmpty(t, OpLatencyTaskStats())
 		require.NotEmpty(t, OpLatencyStats())
 		require.NotEmpty(t, OpLatencyPrecompileStats())
 		require.NotEmpty(t, OpLatencyCodeDepositStats())
@@ -997,9 +1000,86 @@ func TestOpLatencySideWork(t *testing.T) {
 		require.Empty(t, OpLatencyCallOutOfGasStats())
 		require.Empty(t, OpLatencyCreateCollisionStats())
 		require.Empty(t, OpLatencyTxStats())
+		require.Empty(t, OpLatencyTaskStats())
 		txs, gas := OpLatencyUntimedTxGas()
 		require.Zero(t, txs)
 		require.Zero(t, gas)
+	})
+}
+
+// TestOpLatencyTask checks, under a fake clock, exactly what the samples of a
+// parallel executor's task and of the transactions applied in it cover.
+func TestOpLatencyTask(t *testing.T) {
+	const (
+		spin = 100_000
+		// Work of the task's own, which its sample must cover, and work that
+		// its sample must leave out.
+		mine  = 7
+		other = 1_000_000
+	)
+	opLatencyTestSetup(t)
+	useOpLatencyFakeClock(t)
+	evm := newOpLatencySideTestEVM(t, spin)
+	sender := AccountRef(common.Address{'s', 'e', 'n', 'd', 'e', 'r'})
+
+	// A worker applies transactions before the task, which the task must not
+	// count.
+	prev := evm.BeginOpLatencyTx()
+	spinOpLatency(other)
+	prev.Discard()
+
+	task := evm.BeginOpLatencyTask()
+	spinOpLatency(mine)
+	task.Pause()
+	spinOpLatency(other) // such as the executor timing the task
+	task.Resume()
+	spinOpLatency(mine)
+
+	// A transaction calling a precompile, whose sample starts after work of
+	// neither the transaction's nor the task's, such as working out what to
+	// key the transaction by.
+	tx := evm.BeginOpLatencyTx()
+	spinOpLatency(other)
+	tx.Start()
+	_, _, err := evm.Call(sender, opLatencySpinPrecompile, nil, 10_000_000, new(uint256.Int))
+	require.NoError(t, err)
+	tx.End(21_000, 0)
+	spinOpLatency(mine)
+
+	// A transaction that is not applied after all.
+	tx = evm.BeginOpLatencyTx()
+	spinOpLatency(other)
+	tx.Discard()
+	spinOpLatency(mine)
+
+	task.End(OpLatencyValidateTask, 1)
+
+	require.Equal(t, []OpLatencyTaskStat{{
+		Kind:  OpLatencyValidateTask,
+		Gas:   1,
+		Count: 1,
+		// One read for each pause and each transaction applied.
+		Mean:  4*mine + 1 + 1 + 2,
+		Reads: 1 + 1 + 2,
+	}}, OpLatencyTaskStats())
+	require.Equal(t, []OpLatencyTxStat{{
+		IntrinsicGas: 21_000,
+		Count:        1,
+		// One read for the precompile run cut out of it.
+		Mean:  2,
+		Reads: 2,
+	}}, OpLatencyTxStats())
+	runs := OpLatencyPrecompileStats()
+	require.Len(t, runs, 1)
+	require.Equal(t, float64(spin+1), runs[0].Mean)
+
+	t.Run("zero task", func(t *testing.T) {
+		ResetOpLatencyStats()
+		var task OpLatencyTask
+		task.Pause()
+		task.Resume()
+		task.End(OpLatencyExecuteTask, 1)
+		require.Empty(t, OpLatencyTaskStats())
 	})
 }
 

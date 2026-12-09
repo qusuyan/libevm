@@ -245,8 +245,9 @@ var opLatency struct {
 
 	// sideMu guards everything recorded outside the collectors: the samples
 	// of transactions (see [OpLatencyTx]), precompile calls, code deposits,
-	// instructions that could not pay for themselves and creations that found
-	// their address taken, and the tally of untimed transaction gas. They are
+	// instructions that could not pay for themselves, creations that found
+	// their address taken and parallel executors' tasks (see
+	// [OpLatencyTask]), and the tally of untimed transaction gas. They are
 	// far rarer than instructions, so a single lock costs nothing measurable.
 	sideMu          sync.Mutex
 	tx              map[opLatencyTxKey]*opLatencyMoments
@@ -254,6 +255,7 @@ var opLatency struct {
 	codeDeposit     map[uint64]*opLatencyMoments // keyed by gas
 	callOutOfGas    map[opLatencyKey]*opLatencyMoments
 	createCollision map[opLatencyKey]*opLatencyMoments
+	task            map[opLatencyTaskKey]*opLatencyMoments
 	// untimedTxs transactions were charged untimedGas of intrinsic gas in all
 	// for work done outside them; see [OpLatencyTx.End].
 	untimedTxs, untimedGas uint64
@@ -367,8 +369,9 @@ func OpLatencyStats() []OpLatencyStat {
 
 // ResetOpLatencyStats discards everything recorded so far, including the
 // statistics of transactions, precompile calls, code deposits, calls and
-// creations that could not pay for themselves and creations that found their
-// address taken, and the tally of untimed transaction gas.
+// creations that could not pay for themselves, creations that found their
+// address taken and parallel executors' tasks, and the tally of untimed
+// transaction gas.
 func ResetOpLatencyStats() {
 	opLatency.mu.Lock()
 	for _, c := range opLatency.all {
@@ -382,6 +385,7 @@ func ResetOpLatencyStats() {
 	clear(opLatency.codeDeposit)
 	clear(opLatency.callOutOfGas)
 	clear(opLatency.createCollision)
+	clear(opLatency.task)
 	opLatency.untimedTxs, opLatency.untimedGas = 0, 0
 	opLatency.sideMu.Unlock()
 }
@@ -438,12 +442,18 @@ type opLatencyTxKey struct {
 }
 
 // An OpLatencyTx times the part of one transaction's execution that falls
-// outside the interpreter loop. Get one from [EVM.BeginOpLatencyTx]
-// immediately before applying the transaction and call [OpLatencyTx.End]
-// immediately after.
+// outside the interpreter loop. Get one from [EVM.BeginOpLatencyTx] as soon as
+// applying the transaction begins and call [OpLatencyTx.End] as soon as it
+// ends, or [OpLatencyTx.Discard] if the transaction turned out not to be
+// applied.
+//
+// All the time from [EVM.BeginOpLatencyTx] to the end of [OpLatencyTx.End] or
+// [OpLatencyTx.Discard], the profiler's bookkeeping for the transaction
+// included, is cut out of the sample of any [OpLatencyTask] under way.
 type OpLatencyTx struct {
 	in         *EVMInterpreter
-	start      int64  // when the transaction began
+	cut        int64  // when applying the transaction began
+	start      int64  // when the transaction's own sample began
 	rootNanos  int64  // in.opLatencyRootNanos when the transaction began
 	rootReads  uint64 // in.opLatencyRootReads when the transaction began
 	rootFrames uint64 // in.opLatencyRootFrames when the transaction began
@@ -453,22 +463,35 @@ type OpLatencyTx struct {
 // with evm. Call it only while profiling is enabled, so that the transaction's
 // interpreter frames are profiled and can be told apart from the time outside
 // them.
+//
+// The transaction's sample starts here too unless [OpLatencyTx.Start] is
+// called, to leave out of it work done in between that is not the
+// transaction's, such as the profiler's own.
 func (evm *EVM) BeginOpLatencyTx() OpLatencyTx {
+	cut := opLatencyNow()
 	in := evm.interpreter
 	return OpLatencyTx{
 		in:         in,
+		cut:        cut,
+		start:      cut,
 		rootNanos:  in.opLatencyRootNanos,
 		rootReads:  in.opLatencyRootReads,
 		rootFrames: in.opLatencyRootFrames,
-		start:      opLatencyNow(),
 	}
+}
+
+// Start starts the transaction's sample anew, leaving out of it everything
+// since [EVM.BeginOpLatencyTx]. Nothing may run in the EVM in between.
+func (t *OpLatencyTx) Start() {
+	t.start = opLatencyNow()
 }
 
 // End records one transaction-level sample, keyed by the intrinsic gas the
 // transaction was charged less untimedGas, and by whether the transaction ran
-// any code. The sample is the time elapsed since [EVM.BeginOpLatencyTx] less
-// the time spent in between in the top-level interpreter frames, precompile
-// calls and code deposits, all of which are recorded on their own.
+// any code. The sample is the time elapsed since [EVM.BeginOpLatencyTx], or
+// [OpLatencyTx.Start] if called, less the time spent in between in the
+// top-level interpreter frames, precompile calls and code deposits, all of
+// which are recorded on their own.
 //
 // untimedGas is the part of intrinsicGas that pays for work done outside the
 // transaction's application, which the sample does not cover, such as verifying
@@ -477,8 +500,7 @@ func (evm *EVM) BeginOpLatencyTx() OpLatencyTx {
 //
 // Like an instruction's, the sample includes measurement overhead: about one
 // clock read, and one more for each top-level interpreter frame, precompile
-// call and code deposit; see [OpLatencyTxStat.Reads]. A transaction that is not
-// applied need not be ended.
+// call and code deposit; see [OpLatencyTxStat.Reads].
 func (t OpLatencyTx) End(intrinsicGas, untimedGas uint64) {
 	elapsed := opLatencyNow() - t.start
 	inside := t.in.opLatencyRootNanos - t.rootNanos
@@ -486,12 +508,24 @@ func (t OpLatencyTx) End(intrinsicGas, untimedGas uint64) {
 	ranCode := t.in.opLatencyRootFrames != t.rootFrames
 	untimedGas = min(untimedGas, intrinsicGas)
 	opLatency.sideMu.Lock()
-	defer opLatency.sideMu.Unlock()
 	recordOpLatencySide(&opLatency.tx, opLatencyTxKey{intrinsicGas - untimedGas, ranCode}, elapsed-inside, reads)
 	if untimedGas > 0 {
 		opLatency.untimedTxs++
 		opLatency.untimedGas += untimedGas
 	}
+	opLatency.sideMu.Unlock()
+	t.Discard()
+}
+
+// Discard ends profiling a transaction without recording it, as for one that
+// was not applied after all. Its time is still cut out of any [OpLatencyTask]
+// under way. [OpLatencyTx.End] calls it.
+func (t OpLatencyTx) Discard() {
+	opLatencyBookkeeping()
+	t.in.opLatencyAppliedTxs++
+	// The time goes last, so that nothing but adding it up follows the clock
+	// read.
+	t.in.opLatencyAppliedNanos += opLatencyNow() - t.cut
 }
 
 // OpLatencyUntimedTxGas returns how many recorded transactions were charged
@@ -548,6 +582,149 @@ func OpLatencyTxStats() []OpLatencyTxStat {
 			return !out[i].RanCode
 		}
 		return out[i].IntrinsicGas < out[j].IntrinsicGas
+	})
+	return out
+}
+
+// Parallel executors' task profiling.
+//
+// A parallel executor applies each transaction in a task of one of its
+// workers, and does more besides: an execute task prepares the transaction's
+// state and execution context, and a validate task checks what the
+// transaction read and commits what it wrote. The executor's schedule prices
+// that work at a constant per task, and its time is summarised per kind of
+// task against that constant, the time spent applying transactions (see
+// [OpLatencyTx]) excluded.
+
+// OpLatencyTaskKind identifies the kind of a parallel executor's task.
+type OpLatencyTaskKind uint8
+
+const (
+	// OpLatencyExecuteTask executes a transaction.
+	OpLatencyExecuteTask OpLatencyTaskKind = iota
+	// OpLatencyValidateTask validates and commits a transaction's execution,
+	// executing it again if it read stale state.
+	OpLatencyValidateTask
+)
+
+type opLatencyTaskKey struct {
+	kind OpLatencyTaskKind
+	gas  uint64
+}
+
+// An OpLatencyTask times one task of a parallel executor's worker, less the
+// time spent in it applying transactions, which is recorded on its own (see
+// [OpLatencyTx]). Get one from [EVM.BeginOpLatencyTask], with the EVM that the
+// worker applies transactions with, as soon as the task begins and call
+// [OpLatencyTask.End] as soon as it ends. Work done in between that is not the
+// task's, such as the executor's own timing of it, can be left out of the
+// sample with [OpLatencyTask.Pause] and [OpLatencyTask.Resume].
+//
+// The zero OpLatencyTask does nothing, so that a task can be timed
+// unconditionally while profiling is disabled.
+type OpLatencyTask struct {
+	in *EVMInterpreter
+	// start is when the task began.
+	start int64
+	// paused is the total time paused, less, while paused, when the pause
+	// began.
+	paused int64
+	pauses uint64
+	// in.opLatencyAppliedNanos and in.opLatencyAppliedTxs when the task began.
+	applied    int64
+	appliedTxs uint64
+}
+
+// BeginOpLatencyTask starts timing a task of the worker that applies
+// transactions with evm. Call it only while profiling is enabled.
+func (evm *EVM) BeginOpLatencyTask() OpLatencyTask {
+	opLatencyBookkeeping()
+	in := evm.interpreter
+	t := OpLatencyTask{in: in, applied: in.opLatencyAppliedNanos, appliedTxs: in.opLatencyAppliedTxs}
+	t.start = opLatencyNow()
+	return t
+}
+
+// Pause leaves what follows, up to [OpLatencyTask.Resume], out of the task's
+// sample.
+func (t *OpLatencyTask) Pause() {
+	if t.in == nil {
+		return
+	}
+	t.paused -= opLatencyNow()
+	opLatencyBookkeeping()
+	t.pauses++
+}
+
+// Resume ends a pause begun with [OpLatencyTask.Pause].
+func (t *OpLatencyTask) Resume() {
+	if t.in == nil {
+		return
+	}
+	opLatencyBookkeeping()
+	t.paused += opLatencyNow()
+}
+
+// End records one sample of a task of the given kind, keyed by the gas that
+// the task's own work is priced at, such as what the executor's schedule
+// allots it. The sample is the time elapsed
+// since [EVM.BeginOpLatencyTask] less the time paused and the time spent
+// applying transactions.
+//
+// Like an instruction's, the sample includes measurement overhead: about one
+// clock read, and one more for each pause and each transaction applied; see
+// [OpLatencyTaskStat.Reads].
+func (t *OpLatencyTask) End(kind OpLatencyTaskKind, gas uint64) {
+	if t.in == nil {
+		return
+	}
+	end := opLatencyNow()
+	applied := t.in.opLatencyAppliedNanos - t.applied
+	reads := 1 + t.pauses + t.in.opLatencyAppliedTxs - t.appliedTxs
+	opLatency.sideMu.Lock()
+	recordOpLatencySide(&opLatency.task, opLatencyTaskKey{kind, gas}, end-t.start-t.paused-applied, reads)
+	opLatency.sideMu.Unlock()
+}
+
+// OpLatencyTaskStat summarises the time that parallel executors' tasks of the
+// same kind and gas took, less the time spent in them applying transactions.
+type OpLatencyTaskStat struct {
+	Kind OpLatencyTaskKind
+	// Gas is the gas that the tasks' own work is priced at; see
+	// [OpLatencyTask.End].
+	Gas uint64
+	// Count is the number of tasks summarised.
+	Count uint64
+	// Mean is the average latency in nanoseconds.
+	Mean float64
+	// StdDev is the sample standard deviation of the latency in nanoseconds.
+	// It is zero when Count is 1.
+	StdDev float64
+	// Reads is the average number of clock reads that a sample includes; see
+	// [OpLatencyStat.Reads].
+	Reads float64
+}
+
+// OpLatencyTaskStats returns the task latency summary recorded so far,
+// ordered by kind and then gas. It is safe to call while EVMs are running.
+func OpLatencyTaskStats() []OpLatencyTaskStat {
+	moments := snapshotOpLatencySide(&opLatency.task)
+	out := make([]OpLatencyTaskStat, 0, len(moments))
+	for k, m := range moments {
+		out = append(out, OpLatencyTaskStat{
+			Kind:   k.kind,
+			Gas:    k.gas,
+			Count:  m.count,
+			Mean:   m.mean(),
+			StdDev: math.Sqrt(m.variance()),
+			Reads:  m.meanReads(),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Kind != out[j].Kind {
+			return out[i].Kind < out[j].Kind
+		}
+		return out[i].Gas < out[j].Gas
 	})
 	return out
 }
