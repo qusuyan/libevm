@@ -198,10 +198,11 @@ func (in *EVMInterpreter) Run(contract *Contract, input []byte, readOnly bool) (
 	// Per-instruction latency profiling. The outermost frame turns it on for
 	// the call frames nested under it.
 	var (
-		prof      = in.opLatencyFrame // whether this call is being profiled
-		opStart   int64               // start time of the current instruction
-		opGas     uint64              // gas charged for the current instruction
-		opGasLeft uint64              // gas the frame had left when the current instruction began
+		prof       = in.opLatencyFrame // whether this call is being profiled
+		opStart    int64               // start time of the current instruction
+		opGas      uint64              // gas charged for the current instruction
+		opGasLeft  uint64              // gas the frame had left when the current instruction began
+		opDeferred uint64              // gas the current instruction deferred; see [EVM.SplitGasCost]
 	)
 	if !prof && opLatency.enabled.Load() {
 		// Time the outermost frame so that a transaction can tell the time it
@@ -246,7 +247,7 @@ func (in *EVMInterpreter) Run(contract *Contract, input []byte, readOnly bool) (
 			// Bookkeeping that needs no timing goes before the clock read. No
 			// frame runs before the instruction executes.
 			in.opLatencyChildNanos, in.opLatencyChildReads = 0, 0
-			opGasLeft = contract.Gas
+			opGasLeft, opDeferred = contract.Gas, 0
 			opStart = opLatencyNow()
 		}
 		in.evm.forwardedCallGas = 0
@@ -305,6 +306,7 @@ func (in *EVMInterpreter) Run(contract *Contract, input []byte, readOnly bool) (
 					return nil, ErrOutOfGas
 				}
 				in.evm.chargeDeferredGas(dynamicCost, in.evm.clockGas)
+				opDeferred = dynamicCost - min(dynamicCost, in.evm.clockGas)
 			} else if AlignSchedulerGasWithExecutionTime && operation.executionWriteOp {
 				if err != nil || !contract.TransferGas(dynamicCost) {
 					return nil, ErrOutOfGas
@@ -328,8 +330,11 @@ func (in *EVMInterpreter) Run(contract *Contract, input []byte, readOnly bool) (
 		if prof {
 			// Gas forwarded to a callee is not consumed by this instruction,
 			// and nor is the stipend that a call transferring value adds to it.
-			// It has to be read now as nested frames overwrite it.
-			opGas = cost - in.evm.forwardedCallGas - opLatencyStipend(op, stack, in.readOnly)
+			// It has to be read now as nested frames overwrite it. Under
+			// deferred gas accounting, an instruction is recorded against
+			// the gas it advances the scheduler clock by, without the gas it
+			// defers, which pays for work done after execution.
+			opGas = cost - in.evm.forwardedCallGas - opLatencyStipend(op, stack, in.readOnly) - opDeferred
 		}
 		// execute the operation
 		res, err = operation.execute(&pc, in, callContext)
