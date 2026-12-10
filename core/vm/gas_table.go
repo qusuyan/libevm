@@ -100,6 +100,7 @@ func gasSStore(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySi
 		y, x    = stack.Back(1), stack.Back(0)
 		current = evm.StateDB.GetState(contract.Address(), x.Bytes32())
 	)
+	evm.reportClockGas(sstoreClockGas(0)) // libevm: see [EVM.SplitGasCost]
 	// The legacy gas metering only takes into consideration the current state
 	// Legacy rules should be applied if we are in Petersburg (removal of EIP-1283)
 	// OR Constantinople is not active
@@ -190,6 +191,7 @@ func gasSStoreEIP2200(evm *EVM, contract *Contract, stack *Stack, mem *Memory, m
 		y, x    = stack.Back(1), stack.Back(0)
 		current = evm.StateDB.GetState(contract.Address(), x.Bytes32())
 	)
+	evm.reportClockGas(sstoreClockGas(0)) // libevm: see [EVM.SplitGasCost]
 	value := common.Hash(y.Bytes32())
 
 	if current == value { // noop (1)
@@ -233,6 +235,7 @@ func makeGasLog(n uint64) gasFunc {
 		if err != nil {
 			return 0, err
 		}
+		memoryExpansionGas := gas // libevm
 
 		if gas, overflow = math.SafeAdd(gas, params.LogGas); overflow {
 			return 0, ErrGasUintOverflow
@@ -248,6 +251,7 @@ func makeGasLog(n uint64) gasFunc {
 		if gas, overflow = math.SafeAdd(gas, memorySizeGas); overflow {
 			return 0, ErrGasUintOverflow
 		}
+		evm.reportClockGas(logClockGas(memoryExpansionGas, n, requestedSize)) // libevm: see [EVM.SplitGasCost]
 		return gas, nil
 	}
 }

@@ -42,8 +42,10 @@ type operation struct {
 	schedulerAccountingGas uint64
 	// executionWriteOp marks state-write opcodes (SSTORE, CREATE, CREATE2,
 	// SELFDESTRUCT) whose dynamic gas includes later trie/root work that is
-	// not part of block execution. When true, the interpreter charges only
-	// schedulerAccountingGas (not the full dynamic cost) to topLevelGasConsumed,
+	// not part of block execution. When true and
+	// AlignSchedulerGasWithExecutionTime is on, the interpreter charges only
+	// schedulerAccountingGas (not the full dynamic cost) to topLevelGasConsumed
+	// (except for SSTORE on an EVM that defers its gas; see [EVM.SplitGasCost]),
 	// keeping the execution-phase scheduler clock free of deferred commit costs.
 	// Consensus gas accounting (contract.Gas, receipts, block admission) is
 	// unchanged.

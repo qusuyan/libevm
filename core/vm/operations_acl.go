@@ -49,6 +49,9 @@ func makeGasSStoreFunc(clearingRefund uint64) gasFunc {
 				panic("impossible case: address was not present in access list during sstore op")
 			}
 		}
+		// For deferred gas accounting, an SSTORE takes as long during execution
+		// as an SLOAD of the same slot; see [EVM.SplitGasCost].
+		evm.reportClockGas(sstoreClockGas(cost))
 		value := common.Hash(y.Bytes32())
 
 		if current == value { // noop (1)

@@ -289,6 +289,7 @@ func (in *EVMInterpreter) Run(contract *Contract, input []byte, readOnly bool) (
 			// Consume the gas and return an error if not enough gas is available.
 			// cost is explicitly set so that the capture state defer method can get the proper cost
 			var dynamicCost uint64
+			in.evm.hasClockGas = false
 			dynamicCost, err = operation.dynamicGas(in.evm, contract, stack, mem, memorySize)
 			cost += dynamicCost // for tracing
 			if forwarded := in.evm.forwardedCallGas; forwarded > 0 {
@@ -296,6 +297,14 @@ func (in *EVMInterpreter) Run(contract *Contract, input []byte, readOnly bool) (
 					return nil, ErrOutOfGas
 				}
 				in.evm.ConsumeTopLevelGas(dynamicCost - forwarded)
+			} else if in.evm.splitGasCost && in.evm.hasClockGas {
+				// The contract pays for the opcode in full, but the scheduler
+				// clock advances only by the clock gas its gas function
+				// reported; the rest is deferred. See [EVM.SplitGasCost].
+				if err != nil || !contract.TransferGas(dynamicCost) {
+					return nil, ErrOutOfGas
+				}
+				in.evm.chargeDeferredGas(dynamicCost, in.evm.clockGas)
 			} else if AlignSchedulerGasWithExecutionTime && operation.executionWriteOp {
 				if err != nil || !contract.TransferGas(dynamicCost) {
 					return nil, ErrOutOfGas
