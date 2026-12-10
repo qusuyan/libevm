@@ -54,14 +54,14 @@ type EVMInterpreter struct {
 	returnData []byte // Last CALL's return data for subsequent reuse
 
 	// Per-instruction latency profiling; see op_latency.go.
-	opLatency *opLatencyCollector // Non-nil only while a profiled top-level call is running
+	opLatencyFrame bool // Whether a profiled top-level call is running
 	// The time to cut out of the innermost sample under way in a profiled
 	// frame, that of the current instruction or of a precompile run or code
 	// deposit made under it: the time of the call frames, precompile runs and
 	// code deposits nested in it. Outside profiled frames, opLatencyRootNanos
 	// serves instead.
 	opLatencyChildNanos int64
-	opLatencyChildReads uint64 // Clock reads that cutting out opLatencyChildNanos leaves in the sample; see [OpLatencyStat.Reads]
+	opLatencyChildReads uint64 // Clock reads that cutting out opLatencyChildNanos leaves in the sample; see [OpLatencyTxRowSample]
 	opLatencyRootNanos  int64  // Total time spent at the top level in profiled call frames, precompile runs and code deposits; see [EVM.BeginOpLatencyTx]
 	opLatencyRootReads  uint64 // Clock reads that the time outside the interpreter loop includes besides its own, accumulated like opLatencyRootNanos
 	opLatencyRootFrames uint64 // Number of profiled top-level call frames run
@@ -71,6 +71,10 @@ type EVMInterpreter struct {
 	// see [OpLatencyTask].
 	opLatencyAppliedNanos int64
 	opLatencyAppliedTxs   uint64
+	// The tally of the rows of the transaction being profiled, if any, and of
+	// the last one ended that has not been taken; see [OpLatencyTxRows].
+	opLatencyTxRows     *OpLatencyTxRows
+	opLatencyDoneTxRows *OpLatencyTxRows
 	// Whether the creation that the current instruction made found its address
 	// taken, and the gas it burned; see [EVMInterpreter.opLatencyCollided].
 	opLatencyCollision    bool
@@ -191,32 +195,29 @@ func (in *EVMInterpreter) Run(contract *Contract, input []byte, readOnly bool) (
 			}
 		}()
 	}
-	// Per-instruction latency profiling. The outermost frame takes a collector
-	// and shares it with the call frames nested under it.
+	// Per-instruction latency profiling. The outermost frame turns it on for
+	// the call frames nested under it.
 	var (
-		prof      = in.opLatency // nil unless this call is being profiled
-		opStart   int64          // start time of the current instruction
-		opGas     uint64         // gas charged for the current instruction
-		opGasLeft uint64         // gas the frame had left when the current instruction began
+		prof      = in.opLatencyFrame // whether this call is being profiled
+		opStart   int64               // start time of the current instruction
+		opGas     uint64              // gas charged for the current instruction
+		opGasLeft uint64              // gas the frame had left when the current instruction began
 	)
-	if prof == nil && opLatency.enabled.Load() {
+	if !prof && opLatency.enabled.Load() {
 		// Time the outermost frame so that a transaction can tell the time it
 		// spends outside the interpreter loop from the time inside it, which
 		// is already recorded per instruction; see [EVM.BeginOpLatencyTx].
-		// Taking and releasing the collector count as inside, so that they do
-		// not inflate the time outside.
 		rootStart := opLatencyNow()
-		prof = acquireOpLatencyCollector()
-		in.opLatency = prof
+		prof = true
+		in.opLatencyFrame = true
 		defer func() {
-			in.opLatency = nil
-			releaseOpLatencyCollector(prof)
+			in.opLatencyFrame = false
 			in.opLatencyRootReads++
 			in.opLatencyRootFrames++
 			in.opLatencyRootNanos += opLatencyNow() - rootStart
 		}()
 	}
-	if prof != nil {
+	if prof {
 		outerChildNanos, outerChildReads, frameStart := in.opLatencyChildNanos, in.opLatencyChildReads, opLatencyNow()
 		defer func() {
 			// A call or creation that cannot pay for itself starts no frame and
@@ -225,7 +226,7 @@ func (in *EVMInterpreter) Run(contract *Contract, input []byte, readOnly bool) (
 			if err != nil {
 				end := opLatencyNow()
 				if opLatencyCallOutOfGas(op, err) {
-					recordOpLatencyCallOutOfGas(op, opGasLeft, end-opStart)
+					in.opLatencyTxRows.add(OpLatencyRow{Kind: OpLatencyCallOutOfGasRow, Op: op, Gas: opGasLeft}, end-opStart, 1)
 				}
 			}
 			// Tell the calling instruction how long this frame ran for, so that
@@ -241,7 +242,7 @@ func (in *EVMInterpreter) Run(contract *Contract, input []byte, readOnly bool) (
 	// the execution of one of the operations or until the done flag is set by the
 	// parent context.
 	for {
-		if prof != nil {
+		if prof {
 			// Bookkeeping that needs no timing goes before the clock read. No
 			// frame runs before the instruction executes.
 			in.opLatencyChildNanos, in.opLatencyChildReads = 0, 0
@@ -315,7 +316,7 @@ func (in *EVMInterpreter) Run(contract *Contract, input []byte, readOnly bool) (
 			in.evm.Config.Tracer.CaptureState(pc, op, gasCopy, cost, callContext, in.returnData, in.evm.depth, err)
 			logged = true
 		}
-		if prof != nil {
+		if prof {
 			// Gas forwarded to a callee is not consumed by this instruction,
 			// and nor is the stipend that a call transferring value adds to it.
 			// It has to be read now as nested frames overwrite it.
@@ -323,16 +324,16 @@ func (in *EVMInterpreter) Run(contract *Contract, input []byte, readOnly bool) (
 		}
 		// execute the operation
 		res, err = operation.execute(&pc, in, callContext)
-		if prof != nil {
+		if prof {
 			end := opLatencyNow()
 			nanos, reads := end-opStart-in.opLatencyChildNanos, 1+in.opLatencyChildReads
 			if in.opLatencyCollision {
 				// A creation that found its address taken burned the gas it
 				// was to give the new contract. It is recorded on its own.
 				in.opLatencyCollision = false
-				recordOpLatencyCollision(op, opGas+in.opLatencyCollisionGas, nanos, reads)
+				in.opLatencyTxRows.add(OpLatencyRow{Kind: OpLatencyCreateCollisionRow, Op: op, Gas: opGas + in.opLatencyCollisionGas}, nanos, reads)
 			} else {
-				prof.record(op, opGas, nanos, reads)
+				in.opLatencyTxRows.addInstruction(op, opGas, nanos, reads)
 			}
 		}
 		if err != nil {

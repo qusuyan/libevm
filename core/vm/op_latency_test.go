@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"slices"
 	"sync"
 	"testing"
 
@@ -37,70 +38,17 @@ import (
 	"github.com/ava-labs/libevm/params"
 )
 
-func TestOpLatencyMoments(t *testing.T) {
-	t.Run("matches direct computation", func(t *testing.T) {
-		samples := []uint64{2, 4, 4, 4, 5, 5, 7, 9}
-		var m opLatencyMoments
-		for i, s := range samples {
-			m.add(s, uint64(1+i%2))
-		}
-		require.Equal(t, uint64(len(samples)), m.count)
-		require.InDelta(t, 5.0, m.mean(), 1e-12)
-		require.InDelta(t, 1.5, m.meanReads(), 0)
-		// Sum of squared deviations from the mean is 32, over n-1 = 7.
-		require.InDelta(t, 32.0/7.0, m.variance(), 1e-12)
-	})
-
-	t.Run("fewer than two samples", func(t *testing.T) {
-		var m opLatencyMoments
-		require.Zero(t, m.mean())
-		require.Zero(t, m.variance())
-		require.Zero(t, m.meanReads())
-		m.add(42, 1)
-		require.InDelta(t, 42.0, m.mean(), 0)
-		require.Zero(t, m.variance())
-	})
-
-	t.Run("small variance around a huge mean", func(t *testing.T) {
-		// Floating-point sums of squares lose all precision here; the exact
-		// integer moments must not. Squares also overflow 64 bits.
-		const base = uint64(1) << 40
-		var m opLatencyMoments
-		for i := 0; i < 1_000_000; i++ {
-			m.add(base+uint64(i%2), 1)
-		}
-		require.NotZero(t, m.sumSqHi, "sum of squares should need more than 64 bits")
-		require.InDelta(t, float64(base)+0.5, m.mean(), 1e-3)
-		// Half the samples are 0.5 below the mean and half 0.5 above.
-		n := 1_000_000.0
-		require.InDelta(t, 0.25*n/(n-1), m.variance(), 1e-9)
-	})
-
-	t.Run("merge equals adding to one", func(t *testing.T) {
-		var a, b, all opLatencyMoments
-		for i := uint64(0); i < 1000; i++ {
-			v, reads := i*i*1_000_003, 1+i%4
-			all.add(v, reads)
-			if i%3 == 0 {
-				a.add(v, reads)
-			} else {
-				b.add(v, reads)
-			}
-		}
-		a.merge(&b)
-		require.Equal(t, all, a)
-	})
-}
-
 // opLatencyTestSetup enables profiling on empty statistics and restores the
 // disabled, empty state when the test ends.
 func opLatencyTestSetup(t *testing.T) {
 	t.Helper()
-	ResetOpLatencyStats()
+	installOpLatencyTestSink()
+	ResetOpLatencyTxRows()
 	SetOpLatencyProfiling(true)
 	t.Cleanup(func() {
 		SetOpLatencyProfiling(false)
-		ResetOpLatencyStats()
+		ResetOpLatencyTxRows()
+		opLatencyTestSink = nil
 	})
 }
 
@@ -196,7 +144,7 @@ func TestOpLatencyProfiling(t *testing.T) {
 	for i := 0; i < txs; i++ {
 		callOpLatencyCaller(t, evm)
 	}
-	require.Nil(t, evm.interpreter.opLatency, "collector must be released after the top-level call")
+	require.False(t, evm.interpreter.opLatencyFrame, "the top-level call must end profiling")
 
 	stats := opLatencyStatsByKey(t)
 	wantCounts := map[opLatencyKey]uint64{
@@ -242,69 +190,16 @@ func TestOpLatencyProfiling(t *testing.T) {
 	callNanos := cold.Mean*float64(cold.Count) + warm.Mean*float64(warm.Count)
 	require.Less(t, callNanos, calleeNanos/2, "CALL latency should be exclusive of the callee's instructions")
 
-	t.Run("sorted by op then gas", func(t *testing.T) {
-		all := OpLatencyStats()
-		for i := 1; i < len(all); i++ {
-			prev, cur := all[i-1], all[i]
-			require.True(t, prev.Op < cur.Op || (prev.Op == cur.Op && prev.Gas < cur.Gas))
-		}
-	})
-
-	t.Run("reset", func(t *testing.T) {
-		ResetOpLatencyStats()
-		require.Empty(t, OpLatencyStats())
-		callOpLatencyCaller(t, evm)
-		require.Equal(t, uint64(1), opLatencyStatsByKey(t)[opLatencyWarmCall].Count)
-	})
-}
-
-func TestOpLatencyProfilingDisabled(t *testing.T) {
-	ResetOpLatencyStats()
-	require.False(t, OpLatencyProfilingEnabled())
-	callOpLatencyCaller(t, newOpLatencyTestEVM(t))
-	require.Empty(t, OpLatencyStats())
-}
-
-func TestOpLatencyProfilingConcurrent(t *testing.T) {
-	opLatencyTestSetup(t)
-
-	const (
-		workers      = 8
-		txsPerWorker = 4
-	)
-	var wg sync.WaitGroup
-	for i := 0; i < workers; i++ {
-		evm := newOpLatencyTestEVM(t)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < txsPerWorker; j++ {
-				if _, _, err := evm.Call(AccountRef(common.Address{}), opLatencyCaller, nil, 10_000_000, new(uint256.Int)); err != nil {
-					t.Error(err)
-				}
-				// Reading concurrently with running EVMs must be safe.
-				OpLatencyStats()
-			}
-		}()
-	}
-	wg.Wait()
-
-	stats := opLatencyStatsByKey(t)
-	const txs = workers * txsPerWorker
-	require.Equal(t, uint64(workers), stats[opLatencyColdCall].Count)
-	require.Equal(t, uint64(txs-workers), stats[opLatencyWarmCall].Count)
-	require.Equal(t, uint64(txs*opLatencyLoopIters), stats[opLatencyKey{JUMPI, GasSlowStep}].Count)
-
-	opLatency.mu.Lock()
-	defer opLatency.mu.Unlock()
-	require.LessOrEqual(t, len(opLatency.all), workers+1, "collectors should be reused across top-level calls")
-	require.Len(t, opLatency.free, len(opLatency.all), "all collectors should be released")
 }
 
 func TestOpLatencyClockOverhead(t *testing.T) {
 	overhead := OpLatencyClockOverhead()
 	require.Greater(t, overhead, 0.0)
 	require.Less(t, overhead, 1e6, "a clock read should take far less than a millisecond")
+
+	// A clock that advances by one per read.
+	useOpLatencyFakeClock(t)
+	require.Equal(t, 1.0, OpLatencyClockOverhead())
 }
 
 // spinOpLatency busy-waits for at least d nanoseconds or, under a fake clock,
@@ -380,100 +275,6 @@ func TestOpLatencyTx(t *testing.T) {
 		require.LessOrEqual(t, got.Mean, elapsed-inside+1, "time spent in the interpreter must be excluded")
 	})
 
-	t.Run("without code", func(t *testing.T) {
-		opLatencyTestSetup(t)
-		evm := newOpLatencyTestEVM(t)
-
-		tx := evm.BeginOpLatencyTx()
-		spinOpLatency(spin)
-		// A plain transfer to an account without code runs no instructions.
-		_, _, err := evm.Call(AccountRef(common.Address{}), common.Address{'e', 'o', 'a'}, nil, 100_000, new(uint256.Int))
-		require.NoError(t, err)
-		tx.End(21_000, 0)
-
-		require.Empty(t, OpLatencyStats())
-		stats := opLatencyTxStatsByKey(t)
-		require.Len(t, stats, 1)
-		got, ok := stats[opLatencyTxKey{21_000, false}]
-		require.True(t, ok, "the transaction ran no code")
-		require.Equal(t, uint64(1), got.Count)
-		require.GreaterOrEqual(t, got.Mean, float64(spin))
-	})
-
-	t.Run("one top-level frame per call", func(t *testing.T) {
-		opLatencyTestSetup(t)
-		evm := newOpLatencyTestEVM(t)
-		in := evm.interpreter
-
-		frames := in.opLatencyRootFrames
-		callOpLatencyCaller(t, evm) // the caller's CALL nests a second frame
-		require.Equal(t, frames+1, in.opLatencyRootFrames)
-		require.Nil(t, in.opLatency, "collector must be released after the top-level call")
-	})
-
-	t.Run("keys, order and reset", func(t *testing.T) {
-		opLatencyTestSetup(t)
-		evm := newOpLatencyTestEVM(t)
-
-		record := func(intrinsicGas uint64, runCode bool) {
-			tx := evm.BeginOpLatencyTx()
-			if runCode {
-				callOpLatencyCaller(t, evm)
-			}
-			tx.End(intrinsicGas, 0)
-		}
-		record(53_000, false)
-		record(21_000, true)
-		record(21_000, false)
-		record(21_000, false)
-		record(21_064, true)
-
-		wantCounts := map[opLatencyTxKey]uint64{
-			{21_000, false}: 2,
-			{53_000, false}: 1,
-			{21_000, true}:  1,
-			{21_064, true}:  1,
-		}
-		gotCounts := make(map[opLatencyTxKey]uint64)
-		for k, s := range opLatencyTxStatsByKey(t) {
-			gotCounts[k] = s.Count
-		}
-		require.Equal(t, wantCounts, gotCounts)
-
-		all := OpLatencyTxStats()
-		for i := 1; i < len(all); i++ {
-			prev, cur := all[i-1], all[i]
-			require.True(t,
-				(!prev.RanCode && cur.RanCode) || (prev.RanCode == cur.RanCode && prev.IntrinsicGas < cur.IntrinsicGas),
-				"%+v must sort before %+v", prev, cur,
-			)
-		}
-
-		ResetOpLatencyStats()
-		require.Empty(t, OpLatencyTxStats())
-		require.Empty(t, OpLatencyStats())
-		record(21_000, false)
-		require.Equal(t, uint64(1), opLatencyTxStatsByKey(t)[opLatencyTxKey{21_000, false}].Count)
-	})
-
-	t.Run("untimed gas", func(t *testing.T) {
-		opLatencyTestSetup(t)
-		evm := newOpLatencyTestEVM(t)
-		for _, untimed := range []uint64{0, 125_000, 150_000} {
-			tx := evm.BeginOpLatencyTx()
-			tx.End(21_000+untimed, untimed)
-		}
-		require.Equal(t, uint64(3), opLatencyTxStatsByKey(t)[opLatencyTxKey{21_000, false}].Count, "untimed gas is left out of the key")
-		txs, gas := OpLatencyUntimedTxGas()
-		require.Equal(t, uint64(2), txs)
-		require.Equal(t, uint64(275_000), gas)
-
-		ResetOpLatencyStats()
-		txs, gas = OpLatencyUntimedTxGas()
-		require.Zero(t, txs)
-		require.Zero(t, gas)
-	})
-
 	t.Run("concurrent", func(t *testing.T) {
 		opLatencyTestSetup(t)
 
@@ -510,7 +311,6 @@ func TestOpLatencyTx(t *testing.T) {
 const (
 	opLatencySpinGas      = 1234
 	opLatencyInnerGas     = 200
-	opLatencyOuterGas     = 100
 	opLatencyMultiGas     = 300
 	opLatencyStarvingGas  = 400
 	opLatencyPassingGas   = 500
@@ -526,10 +326,9 @@ var (
 	opLatencySpinPrecompile     = common.Address{'s', 'p', 'i', 'n'}
 	opLatencyCallbackPrecompile = common.Address{'c', 'a', 'l', 'l', 'b', 'a', 'c', 'k'}
 	// Stateful precompiles that spin, consume their own gas and then call back
-	// into the EVM: the inner one calls opLatencyCallee, the outer one a
-	// contract that calls the inner one, and the multi one both in turn.
+	// into the EVM: the inner one calls opLatencyCallee, the multi one that
+	// and then a contract that calls the inner one.
 	opLatencyInnerPrecompile = common.Address{'i', 'n', 'n', 'e', 'r'}
-	opLatencyOuterPrecompile = common.Address{'o', 'u', 't', 'e', 'r'}
 	opLatencyMultiPrecompile = common.Address{'m', 'u', 'l', 't', 'i'}
 	// opLatencyStarvingPrecompile spins, consumes opLatencyStarvingGas, calls
 	// opLatencyCallee and then calls opLatencySpinPrecompile with less gas than
@@ -542,7 +341,6 @@ var (
 	opLatencySpinCaller     = common.BytesToAddress([]byte("spin caller"))
 	opLatencyCallbackCaller = common.BytesToAddress([]byte("callback caller"))
 	opLatencyInnerCaller    = common.BytesToAddress([]byte("inner caller"))
-	opLatencyOuterCaller    = common.BytesToAddress([]byte("outer caller"))
 	opLatencyMultiCaller    = common.BytesToAddress([]byte("multi caller"))
 	// opLatencyStarvedCaller calls opLatencySpinPrecompile with less gas than
 	// it costs.
@@ -755,7 +553,6 @@ func newOpLatencySideTestEVM(t *testing.T, spin int64) *EVM {
 				return env.Call(opLatencyCallee, nil, env.Gas(), new(uint256.Int))
 			}),
 			opLatencyInnerPrecompile:   opLatencyStatefulPrecompile(spin, opLatencyInnerGas, opLatencyCallee),
-			opLatencyOuterPrecompile:   opLatencyStatefulPrecompile(spin, opLatencyOuterGas, opLatencyInnerCaller),
 			opLatencyMultiPrecompile:   opLatencyStatefulPrecompile(spin, opLatencyMultiGas, opLatencyCallee, opLatencyInnerCaller),
 			opLatencyFactoryPrecompile: opLatencyStatefulPrecompile(spin, opLatencyFactoryGas, opLatencyCallbackFactory),
 			opLatencyPassingPrecompile: NewStatefulPrecompile(func(env PrecompileEnvironment, _ []byte) ([]byte, error) {
@@ -801,7 +598,6 @@ func newOpLatencySideTestEVM(t *testing.T, spin int64) *EVM {
 		opLatencySpinCaller:     opLatencyCallCode(opLatencySpinPrecompile),
 		opLatencyCallbackCaller: opLatencyCallCode(opLatencyCallbackPrecompile),
 		opLatencyInnerCaller:    opLatencyCallCode(opLatencyInnerPrecompile),
-		opLatencyOuterCaller:    opLatencyCallCode(opLatencyOuterPrecompile),
 		opLatencyMultiCaller:    opLatencyCallCode(opLatencyMultiPrecompile),
 		opLatencyStarvedCaller:  opLatencyCallCodeWithGas(opLatencySpinPrecompile, opLatencySpinGas-1),
 		opLatencyFactory:        opLatencyFactoryCode,
@@ -841,170 +637,6 @@ func newOpLatencySideTestEVM(t *testing.T, spin int64) *EVM {
 		CanTransfer: func(StateDB, common.Address, *uint256.Int) bool { return true },
 	}
 	return NewEVM(vmctx, TxContext{}, opLatencySpinSetCode{statedb, spin}, params.AllEthashProtocolChanges, Config{})
-}
-
-// opLatencyOpNanos returns the total latency recorded for op, at any gas.
-func opLatencyOpNanos(op OpCode) float64 {
-	var total float64
-	for _, s := range OpLatencyStats() {
-		if s.Op == op {
-			total += s.Mean * float64(s.Count)
-		}
-	}
-	return total
-}
-
-func TestOpLatencySideWork(t *testing.T) {
-	const (
-		spin = 2_000_000 // nanoseconds taken by every precompile run and code deposit
-		// Far more than anything recorded takes, other than the spins and the
-		// callee's loop.
-		small = spin / 2
-	)
-	opLatencyTestSetup(t)
-	evm := newOpLatencySideTestEVM(t, spin)
-	sender := AccountRef(common.Address{'s', 'e', 'n', 'd', 'e', 'r'})
-
-	// applyTx records fn as one transaction and returns its only sample.
-	applyTx := func(t *testing.T, fn func() error) OpLatencyTxStat {
-		t.Helper()
-		ResetOpLatencyStats()
-		tx := evm.BeginOpLatencyTx()
-		require.NoError(t, fn())
-		tx.End(21_000, 0)
-		txs := OpLatencyTxStats()
-		require.Len(t, txs, 1)
-		require.Equal(t, uint64(1), txs[0].Count)
-		return txs[0]
-	}
-	call := func(addr common.Address) func() error {
-		return func() error {
-			_, _, err := evm.Call(sender, addr, nil, 10_000_000, new(uint256.Int))
-			return err
-		}
-	}
-	// onlyPrecompileRun returns the only precompile run recorded.
-	onlyPrecompileRun := func(t *testing.T, addr common.Address) OpLatencyPrecompileStat {
-		t.Helper()
-		runs := OpLatencyPrecompileStats()
-		require.Len(t, runs, 1)
-		require.Equal(t, addr, runs[0].Address)
-		require.Equal(t, uint64(1), runs[0].Count)
-		require.GreaterOrEqual(t, runs[0].Mean, float64(spin))
-		return runs[0]
-	}
-
-	t.Run("precompile called by an instruction", func(t *testing.T) {
-		tx := applyTx(t, call(opLatencySpinCaller))
-		run := onlyPrecompileRun(t, opLatencySpinPrecompile)
-		require.Equal(t, uint64(opLatencySpinGas), run.Gas)
-		require.Less(t, opLatencyOpNanos(CALL), float64(small), "the CALL must exclude the precompile")
-		require.True(t, tx.RanCode)
-		require.Less(t, tx.Mean, float64(small), "the transaction must exclude the precompile")
-	})
-
-	t.Run("precompile called by a transaction", func(t *testing.T) {
-		tx := applyTx(t, call(opLatencySpinPrecompile))
-		run := onlyPrecompileRun(t, opLatencySpinPrecompile)
-		require.Equal(t, uint64(opLatencySpinGas), run.Gas)
-		require.Empty(t, OpLatencyStats())
-		require.False(t, tx.RanCode)
-		require.Less(t, tx.Mean, float64(small), "the transaction must exclude the precompile")
-	})
-
-	// The callee's instructions are recorded per instruction, so the
-	// precompile's latency must exclude them, while whatever called the
-	// precompile must exclude both.
-	checkCallback := func(t *testing.T) {
-		t.Helper()
-		run := onlyPrecompileRun(t, opLatencyCallbackPrecompile)
-		require.Equal(t, uint64(opLatencySpinGas), run.Gas, "the precompile's gas must exclude that of the frame it called")
-		require.Equal(t, uint64(opLatencyLoopIters), opLatencyStatsByKey(t)[opLatencyKey{JUMPI, GasSlowStep}].Count)
-		loop := opLatencyInstructionNanos() - opLatencyOpNanos(CALL)
-		require.Greater(t, loop, float64(small), "test needs the callee to run for longer")
-		require.Less(t, run.Mean, float64(spin)+loop/2, "the precompile must exclude the frame it called")
-	}
-
-	t.Run("precompile calling back into the EVM, called by an instruction", func(t *testing.T) {
-		tx := applyTx(t, call(opLatencyCallbackCaller))
-		checkCallback(t)
-		require.Less(t, opLatencyOpNanos(CALL), float64(small), "the CALL must exclude the precompile")
-		require.Less(t, tx.Mean, float64(small), "the transaction must exclude the precompile")
-	})
-
-	t.Run("precompile calling back into the EVM, called by a transaction", func(t *testing.T) {
-		tx := applyTx(t, call(opLatencyCallbackPrecompile))
-		checkCallback(t)
-		require.True(t, tx.RanCode, "the precompile ran code")
-		require.Less(t, tx.Mean, float64(small), "the transaction must exclude the precompile")
-	})
-
-	checkDeposit := func(t *testing.T) {
-		t.Helper()
-		deposits := OpLatencyCodeDepositStats()
-		require.Len(t, deposits, 1)
-		require.Equal(t, uint64(10*params.CreateDataGas), deposits[0].Gas)
-		require.Equal(t, uint64(1), deposits[0].Count)
-		require.GreaterOrEqual(t, deposits[0].Mean, float64(spin))
-		require.Empty(t, OpLatencyPrecompileStats())
-	}
-
-	t.Run("code deposit by an instruction", func(t *testing.T) {
-		tx := applyTx(t, call(opLatencyFactory))
-		checkDeposit(t)
-		var returns uint64
-		for _, s := range OpLatencyStats() {
-			if s.Op == RETURN {
-				returns += s.Count
-			}
-		}
-		require.Equal(t, uint64(1), returns, "the init code ran")
-		require.Less(t, opLatencyOpNanos(CREATE), float64(small), "the CREATE must exclude the deposit")
-		require.Less(t, tx.Mean, float64(small), "the transaction must exclude the deposit")
-	})
-
-	t.Run("code deposit by a transaction", func(t *testing.T) {
-		tx := applyTx(t, func() error {
-			_, _, _, err := evm.Create(sender, opLatencyInitCode, 10_000_000, new(uint256.Int))
-			return err
-		})
-		checkDeposit(t)
-		require.True(t, tx.RanCode, "the init code ran")
-		require.Less(t, tx.Mean, float64(small), "the transaction must exclude the deposit")
-	})
-
-	t.Run("reset", func(t *testing.T) {
-		ResetOpLatencyStats()
-		tx := evm.BeginOpLatencyTx()
-		require.NoError(t, call(opLatencyFactory)())
-		require.NoError(t, call(opLatencySpinPrecompile)())
-		_, _, err := evm.Call(sender, opLatencyCaller, nil, opLatencyCallSetupGas(CALL)+50, new(uint256.Int))
-		require.ErrorIs(t, err, ErrOutOfGas)
-		require.NoError(t, call(opLatencyCollidingFactory)())
-		tx.End(21_000+5, 5)
-		task := evm.BeginOpLatencyTask()
-		task.End(OpLatencyExecuteTask, 1)
-		require.NotEmpty(t, OpLatencyTaskStats())
-		require.NotEmpty(t, OpLatencyStats())
-		require.NotEmpty(t, OpLatencyPrecompileStats())
-		require.NotEmpty(t, OpLatencyCodeDepositStats())
-		require.NotEmpty(t, OpLatencyCallOutOfGasStats())
-		require.NotEmpty(t, OpLatencyCreateCollisionStats())
-		require.NotEmpty(t, OpLatencyTxStats())
-		txs, _ := OpLatencyUntimedTxGas()
-		require.Equal(t, uint64(1), txs)
-		ResetOpLatencyStats()
-		require.Empty(t, OpLatencyStats())
-		require.Empty(t, OpLatencyPrecompileStats())
-		require.Empty(t, OpLatencyCodeDepositStats())
-		require.Empty(t, OpLatencyCallOutOfGasStats())
-		require.Empty(t, OpLatencyCreateCollisionStats())
-		require.Empty(t, OpLatencyTxStats())
-		require.Empty(t, OpLatencyTaskStats())
-		txs, gas := OpLatencyUntimedTxGas()
-		require.Zero(t, txs)
-		require.Zero(t, gas)
-	})
 }
 
 // TestOpLatencyTask checks, under a fake clock, exactly what the samples of a
@@ -1052,7 +684,7 @@ func TestOpLatencyTask(t *testing.T) {
 	tx.Discard()
 	spinOpLatency(mine)
 
-	task.End(OpLatencyValidateTask, 1)
+	task.End(OpLatencyValidateTask, 1, nil)
 
 	require.Equal(t, []OpLatencyTaskStat{{
 		Kind:  OpLatencyValidateTask,
@@ -1078,9 +710,137 @@ func TestOpLatencyTask(t *testing.T) {
 		var task OpLatencyTask
 		task.Pause()
 		task.Resume()
-		task.End(OpLatencyExecuteTask, 1)
+		task.End(OpLatencyExecuteTask, 1, nil)
 		require.Empty(t, OpLatencyTaskStats())
 	})
+}
+
+func TestOpLatencyTxRows(t *testing.T) {
+	const spin = 100_000
+	opLatencyTestSetup(t)
+	useOpLatencyFakeClock(t)
+	evm := newOpLatencySideTestEVM(t, spin)
+	sender := AccountRef(common.Address{'s', 'e', 'n', 'd', 'e', 'r'})
+	apply := func(t *testing.T, addr common.Address) *OpLatencyTxRows {
+		t.Helper()
+		ResetOpLatencyStats()
+		tx := evm.BeginOpLatencyTx()
+		_, _, err := evm.Call(sender, addr, nil, 10_000_000, new(uint256.Int))
+		require.NoError(t, err)
+		tx.End(21_000, 0)
+		rows := evm.TakeOpLatencyTxRows()
+		requireOpLatencyTxRowsPooled(t, rows)
+		return rows
+	}
+
+	t.Run("taken tally kept", func(t *testing.T) {
+		// A tally taken is the caller's alone: neither later transactions
+		// nor the pool touch it.
+		first := apply(t, opLatencyCaller)
+		kept := slices.Clone(first.Samples)
+		for range 3 {
+			apply(t, opLatencySpinPrecompile).Release()
+		}
+		require.Equal(t, kept, first.Samples)
+		first.Release()
+	})
+
+	t.Run("task", func(t *testing.T) {
+		task := evm.BeginOpLatencyTask()
+		rows := apply(t, opLatencySpinPrecompile)
+		task.End(OpLatencyValidateTask, 1, rows)
+		// The task's own sample, and the precompile run and transaction, as
+		// before.
+		requireOpLatencyTxRowsPooled(t, rows)
+		rows.Release()
+	})
+
+	t.Run("not applied", func(t *testing.T) {
+		tx := evm.BeginOpLatencyTx()
+		_, _, err := evm.Call(sender, opLatencyCaller, nil, 10_000_000, new(uint256.Int))
+		require.NoError(t, err)
+		tx.Discard()
+		require.Nil(t, evm.TakeOpLatencyTxRows())
+		require.Nil(t, evm.interpreter.opLatencyTxRows, "the tally is dropped")
+	})
+
+	t.Run("not applied after one not taken", func(t *testing.T) {
+		tx := evm.BeginOpLatencyTx()
+		tx.End(21_000, 0)
+		tx = evm.BeginOpLatencyTx()
+		tx.Discard()
+		require.Nil(t, evm.TakeOpLatencyTxRows(), "an earlier transaction's tally")
+	})
+
+	t.Run("untimed gas", func(t *testing.T) {
+		tx := evm.BeginOpLatencyTx()
+		tx.End(21_300, 300)
+		rows := evm.TakeOpLatencyTxRows()
+		require.Equal(t, uint64(300), rows.UntimedGas)
+		require.Equal(t, OpLatencyRow{Kind: OpLatencyTxRow, Gas: 21_000}, rows.Samples[0].Row)
+		rows.Release()
+		require.Zero(t, newOpLatencyTxRows().UntimedGas, "reused tallies start afresh")
+	})
+
+	t.Run("sample sums", func(t *testing.T) {
+		var s OpLatencyTxRowSample
+		s.add(3, 1)
+		s.add(-2, 2) // a sample that comes out negative counts as zero
+		s.add(5, 3)
+		require.Equal(t, OpLatencyTxRowSample{Count: 3, Nanos: 8, Reads: 6, SumSq: 9 + 25}, s)
+
+		// Net of the clock reads, each sample's on its own.
+		SetOpLatencyClockReadNanos(0.5)
+		t.Cleanup(func() { SetOpLatencyClockReadNanos(0) })
+		s = OpLatencyTxRowSample{}
+		s.add(3, 1)
+		s.add(-2, 2)
+		s.add(5, 3)
+		require.Equal(t, OpLatencyTxRowSample{Count: 3, Nanos: 2.5 - 1 + 3.5, Reads: 6, SumSq: 2.5*2.5 + 1 + 3.5*3.5}, s)
+	})
+
+	t.Run("disabled", func(t *testing.T) {
+		SetOpLatencyProfiling(false)
+		t.Cleanup(func() { SetOpLatencyProfiling(true) })
+		tx := evm.BeginOpLatencyTx()
+		_, _, err := evm.Call(sender, opLatencyCaller, nil, 10_000_000, new(uint256.Int))
+		require.NoError(t, err)
+		tx.End(21_000, 0)
+		require.Nil(t, evm.TakeOpLatencyTxRows())
+	})
+
+	t.Run("collected by block", func(t *testing.T) {
+		a, b, c := newOpLatencyTxRows(), newOpLatencyTxRows(), newOpLatencyTxRows()
+		CollectOpLatencyTxRows(8, 1, a)
+		CollectOpLatencyTxRows(7, 3, b)
+		CollectOpLatencyTxRows(8, 0, c)
+		CollectOpLatencyTxRows(8, 2, nil)
+		require.Equal(t, []OpLatencyBlockTx{{7, 3, b}, {8, 0, c}, {8, 1, a}}, TakeCollectedOpLatencyTxRows())
+		require.Empty(t, TakeCollectedOpLatencyTxRows())
+
+		CollectOpLatencyTxRows(9, 0, newOpLatencyTxRows())
+		ResetOpLatencyStats()
+		require.Empty(t, TakeCollectedOpLatencyTxRows(), "reset")
+	})
+}
+
+// requireOpLatencyTxRowsPooled requires rows to hold exactly the samples that
+// the profiler has taken since the statistics were last reset.
+func requireOpLatencyTxRowsPooled(t *testing.T, rows *OpLatencyTxRows) {
+	t.Helper()
+	byRow := func(samples []OpLatencyTxRowSample) map[OpLatencyRow]OpLatencyTxRowSample {
+		m := make(map[OpLatencyRow]OpLatencyTxRowSample)
+		for _, s := range samples {
+			_, dup := m[s.Row]
+			require.Falsef(t, dup, "row %+v tallied twice", s.Row)
+			m[s.Row] = s
+		}
+		return m
+	}
+	sink := opLatencyTestSink
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	require.Equal(t, byRow(sink.rows.Samples), byRow(rows.Samples))
 }
 
 // requireOpLatencyRows requires got to hold exactly the rows of want, which is
@@ -1259,30 +1019,6 @@ func TestOpLatencyExact(t *testing.T) {
 			precompiles: []OpLatencyPrecompileStat{precompile(opLatencyCallbackPrecompile, opLatencySpinGas, spin, 2)},
 			ranCode:     true,
 			txReads:     2,
-		},
-		{
-			name:   "nested precompiles",
-			apply:  call(opLatencyOuterCaller, 10_000_000),
-			ops:    map[OpCode]float64{CALL: 2},
-			jumpis: callee,
-			precompiles: []OpLatencyPrecompileStat{
-				precompile(opLatencyInnerPrecompile, opLatencyInnerGas, spin, 2),
-				precompile(opLatencyOuterPrecompile, opLatencyOuterGas, spin, 2),
-			},
-			ranCode: true,
-			txReads: 2,
-		},
-		{
-			name:   "nested precompiles, called by a transaction",
-			apply:  call(opLatencyOuterPrecompile, 10_000_000),
-			ops:    map[OpCode]float64{CALL: 2},
-			jumpis: callee,
-			precompiles: []OpLatencyPrecompileStat{
-				precompile(opLatencyInnerPrecompile, opLatencyInnerGas, spin, 2),
-				precompile(opLatencyOuterPrecompile, opLatencyOuterGas, spin, 2),
-			},
-			ranCode: true,
-			txReads: 2,
 		},
 		{
 			name:   "precompile calling back twice",
@@ -1670,6 +1406,13 @@ func TestOpLatencyExact(t *testing.T) {
 			tx := evm.BeginOpLatencyTx()
 			used := tt.apply(t)
 			tx.End(21_000, 0)
+
+			// The transaction's tally holds every sample recorded.
+			rows := evm.TakeOpLatencyTxRows()
+			require.NotNil(t, rows)
+			requireOpLatencyTxRowsPooled(t, rows)
+			rows.Release()
+			require.Nil(t, evm.TakeOpLatencyTxRows(), "taken twice")
 
 			requireOpLatencyRows(t, []OpLatencyTxStat{{
 				IntrinsicGas: 21_000,

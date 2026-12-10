@@ -17,13 +17,8 @@
 package vm
 
 import (
-	"bytes"
 	"errors"
 	"math"
-	"math/big"
-	"math/bits"
-	"sort"
-	"sync"
 	"sync/atomic"
 	_ "unsafe" // for go:linkname
 
@@ -33,10 +28,13 @@ import (
 
 // Per-instruction latency profiling.
 //
-// When enabled, [EVMInterpreter.Run] times every instruction it executes and
-// folds the measurement into a running summary keyed by (opcode, gas charged).
-// Only the count, sum and sum of squares of the latencies are kept, so memory
-// is bounded by the number of distinct keys and not by the length of the trace.
+// When enabled, [EVMInterpreter.Run] times every instruction it executes, and
+// the profiler times the other work that a transaction does. Each sample
+// belongs to a row, such as an (opcode, gas charged) pair; see [OpLatencyRow].
+// Nothing is kept for the whole run: the samples of each transaction are
+// tallied per row, from [EVM.BeginOpLatencyTx] to [OpLatencyTx.End], and handed
+// to the caller; see [OpLatencyTxRows]. Samples taken outside a transaction
+// so profiled are dropped.
 //
 // What a sample covers:
 //   - Latency spans the whole instruction: stack validation, constant and
@@ -50,7 +48,7 @@ import (
 //   - Running a precompile and depositing a created contract's code are
 //     recorded on their own, against the gas they consume, and are subtracted
 //     from the instruction that called the precompile or created the contract;
-//     see [OpLatencyPrecompileStats] and [OpLatencyCodeDepositStats]. A
+//     see [OpLatencyPrecompileRow] and [OpLatencyCodeDepositRow]. A
 //     stateful precompile can call back into the EVM. The call frames that its
 //     calls run are recorded per instruction, and the precompiles that they
 //     run as runs of those precompiles, so their time is not the calling
@@ -66,9 +64,9 @@ import (
 //   - Instructions that fail before executing (stack validation or out of gas)
 //     are not recorded, except that a call- or create-family instruction that
 //     cannot pay for itself is recorded on its own; see
-//     [OpLatencyCallOutOfGasStats]. So is a creation that finds its address
+//     [OpLatencyCallOutOfGasRow]. So is a creation that finds its address
 //     taken, which burns the gas it was to give the new contract; see
-//     [OpLatencyCreateCollisionStats].
+//     [OpLatencyCreateCollisionRow].
 //   - Gas burned in any other way is recorded nowhere. A call frame that fails
 //     with an error other than a revert, such as running out of gas at any
 //     other instruction, and a creation that fails after its init code has run,
@@ -82,8 +80,8 @@ import (
 //     coreth's charge none.
 //   - Every sample includes the cost of about one clock read, plus one more
 //     for each interval cut out of it, such as a nested call frame or a
-//     precompile call. Each statistic reports the average count as Reads; see
-//     [OpLatencyClockOverhead].
+//     precompile call. Each tally subtracts their cost, as
+//     [SetOpLatencyClockReadNanos] sets it; see [OpLatencyTxRowSample].
 //   - Profiling must not be enabled or disabled while an EVM is running; see
 //     [SetOpLatencyProfiling].
 
@@ -124,141 +122,26 @@ func opLatencyBookkeeping() {
 // tests covers, and few enough that the fake clock does not overflow.
 const opLatencyBookkeepingTicks = 1 << 30
 
-type opLatencyKey struct {
-	op  OpCode
-	gas uint64
-}
-
-// opLatencyMoments are the exact integer moments of a set of latencies in
-// nanoseconds. They are cheap to update, exact, and can be merged by addition.
-type opLatencyMoments struct {
-	count uint64
-	sum   uint64
-	// 128-bit sum of squares.
-	sumSqHi, sumSqLo uint64
-	// reads is the total number of clock reads that the latencies include.
-	reads uint64
-}
-
-// add adds a latency that includes the given number of clock reads.
-func (m *opLatencyMoments) add(nanos, reads uint64) {
-	m.count++
-	m.sum += nanos
-	m.reads += reads
-	hi, lo := bits.Mul64(nanos, nanos)
-	var carry uint64
-	m.sumSqLo, carry = bits.Add64(m.sumSqLo, lo, 0)
-	m.sumSqHi += hi + carry
-}
-
-func (m *opLatencyMoments) merge(o *opLatencyMoments) {
-	m.count += o.count
-	m.sum += o.sum
-	m.reads += o.reads
-	var carry uint64
-	m.sumSqLo, carry = bits.Add64(m.sumSqLo, o.sumSqLo, 0)
-	m.sumSqHi += o.sumSqHi + carry
-}
-
-// mean returns the arithmetic mean in nanoseconds.
-func (m *opLatencyMoments) mean() float64 {
-	if m.count == 0 {
-		return 0
-	}
-	return float64(m.sum) / float64(m.count)
-}
-
-// meanReads returns the average number of clock reads per latency.
-func (m *opLatencyMoments) meanReads() float64 {
-	if m.count == 0 {
-		return 0
-	}
-	return float64(m.reads) / float64(m.count)
-}
-
-// variance returns the unbiased sample variance in nanoseconds squared,
-// (n*sumSq - sum^2) / (n*(n-1)), computed exactly before rounding.
-func (m *opLatencyMoments) variance() float64 {
-	if m.count < 2 {
-		return 0
-	}
-	n := new(big.Int).SetUint64(m.count)
-	sum := new(big.Int).SetUint64(m.sum)
-	sumSq := new(big.Int).SetUint64(m.sumSqHi)
-	sumSq.Lsh(sumSq, 64).Add(sumSq, new(big.Int).SetUint64(m.sumSqLo))
-
-	num := sumSq.Mul(sumSq, n)
-	num.Sub(num, sum.Mul(sum, sum))
-	den := n.Mul(n, new(big.Int).SetUint64(m.count-1))
-	v, _ := new(big.Rat).SetFrac(num, den).Float64()
-	return v
-}
-
-// An opLatencyCollector accumulates the samples of one interpreter at a time,
-// so that recording a sample needs no synchronisation.
-type opLatencyCollector struct {
-	// mu is held by the owning interpreter for the duration of a top-level run,
-	// and by readers while they merge the collector into a snapshot.
-	mu    sync.Mutex
-	stats map[opLatencyKey]*opLatencyMoments
-	// last caches the most recent entry per opcode. Most opcodes only ever
-	// charge a single gas amount, so this avoids nearly all map lookups.
-	last [256]struct {
-		gas     uint64
-		moments *opLatencyMoments
-	}
-}
-
-func (c *opLatencyCollector) record(op OpCode, gas uint64, nanos int64, reads uint64) {
-	opLatencyBookkeeping()
-	if nanos < 0 {
-		nanos = 0
-	}
-	e := &c.last[op]
-	m := e.moments
-	if m == nil || e.gas != gas {
-		k := opLatencyKey{op, gas}
-		if m = c.stats[k]; m == nil {
-			m = new(opLatencyMoments)
-			c.stats[k] = m
-		}
-		e.gas, e.moments = gas, m
-	}
-	m.add(uint64(nanos), reads)
-}
-
-func (c *opLatencyCollector) reset() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	clear(c.stats)
-	clear(c.last[:])
-}
-
+// opLatency is the profiler's global state.
 var opLatency struct {
 	enabled atomic.Bool
+	// clockRead holds the bits of the float64 that
+	// [SetOpLatencyClockReadNanos] set.
+	clockRead atomic.Uint64
+}
 
-	mu sync.Mutex
-	// all holds every collector ever created; free holds those not currently
-	// owned by a running interpreter. The number of collectors is bounded by
-	// the peak number of concurrently running top-level EVM calls.
-	all, free []*opLatencyCollector
+// SetOpLatencyClockReadNanos sets the cost in nanoseconds of one clock read,
+// such as [OpLatencyClockOverhead] measures, which is subtracted from every
+// sample once per clock read that it includes; see [OpLatencyTxRowSample].
+// Set it before enabling profiling. It is zero until set.
+func SetOpLatencyClockReadNanos(ns float64) {
+	opLatency.clockRead.Store(math.Float64bits(ns))
+}
 
-	// sideMu guards everything recorded outside the collectors: the samples
-	// of transactions (see [OpLatencyTx]), precompile calls, code deposits,
-	// instructions that could not pay for themselves, creations that found
-	// their address taken and parallel executors' tasks (see
-	// [OpLatencyTask]), and the tally of untimed transaction gas. They are
-	// far rarer than instructions, so a single lock costs nothing measurable.
-	sideMu          sync.Mutex
-	tx              map[opLatencyTxKey]*opLatencyMoments
-	precompile      map[opLatencyPrecompileKey]*opLatencyMoments
-	codeDeposit     map[uint64]*opLatencyMoments // keyed by gas
-	callOutOfGas    map[opLatencyKey]*opLatencyMoments
-	createCollision map[opLatencyKey]*opLatencyMoments
-	task            map[opLatencyTaskKey]*opLatencyMoments
-	// untimedTxs transactions were charged untimedGas of intrinsic gas in all
-	// for work done outside them; see [OpLatencyTx.End].
-	untimedTxs, untimedGas uint64
+// OpLatencyClockReadNanos returns the cost of a clock read that
+// [SetOpLatencyClockReadNanos] set.
+func OpLatencyClockReadNanos() float64 {
+	return math.Float64frombits(opLatency.clockRead.Load())
 }
 
 // SetOpLatencyProfiling enables or disables per-instruction latency profiling
@@ -275,150 +158,6 @@ func OpLatencyProfilingEnabled() bool {
 	return opLatency.enabled.Load()
 }
 
-func acquireOpLatencyCollector() *opLatencyCollector {
-	opLatencyBookkeeping()
-	opLatency.mu.Lock()
-	var c *opLatencyCollector
-	if n := len(opLatency.free); n > 0 {
-		c = opLatency.free[n-1]
-		opLatency.free = opLatency.free[:n-1]
-	} else {
-		c = &opLatencyCollector{stats: make(map[opLatencyKey]*opLatencyMoments)}
-		opLatency.all = append(opLatency.all, c)
-	}
-	opLatency.mu.Unlock()
-
-	c.mu.Lock()
-	return c
-}
-
-func releaseOpLatencyCollector(c *opLatencyCollector) {
-	opLatencyBookkeeping()
-	c.mu.Unlock()
-
-	opLatency.mu.Lock()
-	opLatency.free = append(opLatency.free, c)
-	opLatency.mu.Unlock()
-}
-
-// OpLatencyStat summarises the latency of every recorded execution of one
-// opcode at one gas cost.
-type OpLatencyStat struct {
-	Op OpCode
-	// Gas is the constant plus dynamic gas charged for the instruction,
-	// excluding any gas forwarded to a callee and the stipend that a call
-	// transferring value adds to it. In [OpLatencyCallOutOfGasStats] and
-	// [OpLatencyCreateCollisionStats] it is all the gas that the instruction
-	// cost its frame instead; see there.
-	Gas uint64
-	// Count is the number of executions summarised.
-	Count uint64
-	// Mean is the average latency in nanoseconds.
-	Mean float64
-	// StdDev is the sample standard deviation of the latency in nanoseconds:
-	// the square root of the unbiased sample variance. It is zero when Count
-	// is 1.
-	StdDev float64
-	// Reads is the average number of clock reads that a sample includes: one,
-	// plus one for each interval cut out of it, such as a nested call frame,
-	// a precompile call or a code deposit. Mean less Reads times
-	// [OpLatencyClockOverhead] estimates the latency without the measurement.
-	Reads float64
-}
-
-// OpLatencyStats returns the latency summary recorded so far, ordered by
-// opcode and then gas. It is safe to call while EVMs are running, in which case
-// transactions still in flight are included once they complete.
-func OpLatencyStats() []OpLatencyStat {
-	merged := make(map[opLatencyKey]*opLatencyMoments)
-
-	opLatency.mu.Lock()
-	for _, c := range opLatency.all {
-		c.mu.Lock()
-		for k, m := range c.stats {
-			if dst := merged[k]; dst != nil {
-				dst.merge(m)
-			} else {
-				cp := *m
-				merged[k] = &cp
-			}
-		}
-		c.mu.Unlock()
-	}
-	opLatency.mu.Unlock()
-
-	out := make([]OpLatencyStat, 0, len(merged))
-	for k, m := range merged {
-		out = append(out, OpLatencyStat{
-			Op:     k.op,
-			Gas:    k.gas,
-			Count:  m.count,
-			Mean:   m.mean(),
-			StdDev: math.Sqrt(m.variance()),
-			Reads:  m.meanReads(),
-		})
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Op != out[j].Op {
-			return out[i].Op < out[j].Op
-		}
-		return out[i].Gas < out[j].Gas
-	})
-	return out
-}
-
-// ResetOpLatencyStats discards everything recorded so far, including the
-// statistics of transactions, precompile calls, code deposits, calls and
-// creations that could not pay for themselves, creations that found their
-// address taken and parallel executors' tasks, and the tally of untimed
-// transaction gas.
-func ResetOpLatencyStats() {
-	opLatency.mu.Lock()
-	for _, c := range opLatency.all {
-		c.reset()
-	}
-	opLatency.mu.Unlock()
-
-	opLatency.sideMu.Lock()
-	clear(opLatency.tx)
-	clear(opLatency.precompile)
-	clear(opLatency.codeDeposit)
-	clear(opLatency.callOutOfGas)
-	clear(opLatency.createCollision)
-	clear(opLatency.task)
-	opLatency.untimedTxs, opLatency.untimedGas = 0, 0
-	opLatency.sideMu.Unlock()
-}
-
-// recordOpLatencySide adds a sample to the entry of m for k, creating the map
-// and the entry as needed. The caller must hold opLatency.sideMu.
-func recordOpLatencySide[K comparable](m *map[K]*opLatencyMoments, k K, nanos int64, reads uint64) {
-	opLatencyBookkeeping()
-	if nanos < 0 {
-		nanos = 0
-	}
-	if *m == nil {
-		*m = make(map[K]*opLatencyMoments)
-	}
-	e := (*m)[k]
-	if e == nil {
-		e = new(opLatencyMoments)
-		(*m)[k] = e
-	}
-	e.add(uint64(nanos), reads)
-}
-
-// snapshotOpLatencySide copies *m while holding opLatency.sideMu.
-func snapshotOpLatencySide[K comparable](m *map[K]*opLatencyMoments) map[K]opLatencyMoments {
-	opLatency.sideMu.Lock()
-	defer opLatency.sideMu.Unlock()
-	out := make(map[K]opLatencyMoments, len(*m))
-	for k, e := range *m {
-		out[k] = *e
-	}
-	return out
-}
-
 // Transaction-level latency profiling.
 //
 // The interpreter loop is not all of a transaction's execution. Applying a
@@ -426,7 +165,7 @@ func snapshotOpLatencySide[K comparable](m *map[K]*opLatencyMoments) map[K]opLat
 // the access list, loads the recipient and its code, transfers value, refunds
 // gas and pays the fee, and a plain value transfer runs no instructions at all.
 // That work is paid for by the transaction's intrinsic gas: the base cost plus
-// the calldata, access list and contract creation costs. It is summarised per
+// the calldata, access list and contract creation costs. It is recorded per
 // transaction against the intrinsic gas, less any that pays for work done
 // outside the transaction (see [OpLatencyTx.End]), just as an instruction's
 // latency is against the gas the instruction charged.
@@ -435,11 +174,6 @@ func snapshotOpLatencySide[K comparable](m *map[K]*opLatencyMoments) map[K]opLat
 // creates, are charged as neither intrinsic gas nor instruction gas. They are
 // recorded on their own, as when an instruction does them, and are not part of
 // the transaction's sample.
-
-type opLatencyTxKey struct {
-	intrinsicGas uint64
-	ranCode      bool
-}
 
 // An OpLatencyTx times the part of one transaction's execution that falls
 // outside the interpreter loop. Get one from [EVM.BeginOpLatencyTx] as soon as
@@ -460,9 +194,9 @@ type OpLatencyTx struct {
 }
 
 // BeginOpLatencyTx starts profiling a transaction that is about to be applied
-// with evm. Call it only while profiling is enabled, so that the transaction's
-// interpreter frames are profiled and can be told apart from the time outside
-// them.
+// with evm, and tallying its rows. Call it only while profiling is enabled, so
+// that the transaction's interpreter frames are profiled and can be told apart
+// from the time outside them; otherwise nothing is tallied.
 //
 // The transaction's sample starts here too unless [OpLatencyTx.Start] is
 // called, to leave out of it work done in between that is not the
@@ -470,6 +204,13 @@ type OpLatencyTx struct {
 func (evm *EVM) BeginOpLatencyTx() OpLatencyTx {
 	cut := opLatencyNow()
 	in := evm.interpreter
+	// Any tally not handed over, or handed over and not taken, is stale.
+	in.opLatencyTxRows.Release()
+	in.opLatencyDoneTxRows.Release()
+	in.opLatencyTxRows, in.opLatencyDoneTxRows = nil, nil
+	if opLatency.enabled.Load() {
+		in.opLatencyTxRows = newOpLatencyTxRows()
+	}
 	return OpLatencyTx{
 		in:         in,
 		cut:        cut,
@@ -488,102 +229,47 @@ func (t *OpLatencyTx) Start() {
 
 // End records one transaction-level sample, keyed by the intrinsic gas the
 // transaction was charged less untimedGas, and by whether the transaction ran
-// any code. The sample is the time elapsed since [EVM.BeginOpLatencyTx], or
+// any code, and ends the transaction's tally, which [EVM.TakeOpLatencyTxRows]
+// then returns. The sample is the time elapsed since [EVM.BeginOpLatencyTx], or
 // [OpLatencyTx.Start] if called, less the time spent in between in the
 // top-level interpreter frames, precompile calls and code deposits, all of
 // which are recorded on their own.
 //
 // untimedGas is the part of intrinsicGas that pays for work done outside the
 // transaction's application, which the sample does not cover, such as verifying
-// its predicates when the block is verified. It is tallied on its own; see
-// [OpLatencyUntimedTxGas].
+// its predicates when the block is verified. The tally keeps it as
+// [OpLatencyTxRows.UntimedGas].
 //
 // Like an instruction's, the sample includes measurement overhead: about one
 // clock read, and one more for each top-level interpreter frame, precompile
-// call and code deposit; see [OpLatencyTxStat.Reads].
+// call and code deposit; see [OpLatencyTxRowSample].
 func (t OpLatencyTx) End(intrinsicGas, untimedGas uint64) {
 	elapsed := opLatencyNow() - t.start
 	inside := t.in.opLatencyRootNanos - t.rootNanos
 	reads := 1 + t.in.opLatencyRootReads - t.rootReads
 	ranCode := t.in.opLatencyRootFrames != t.rootFrames
 	untimedGas = min(untimedGas, intrinsicGas)
-	opLatency.sideMu.Lock()
-	recordOpLatencySide(&opLatency.tx, opLatencyTxKey{intrinsicGas - untimedGas, ranCode}, elapsed-inside, reads)
-	if untimedGas > 0 {
-		opLatency.untimedTxs++
-		opLatency.untimedGas += untimedGas
+	if rows := t.in.opLatencyTxRows; rows != nil {
+		rows.add(OpLatencyRow{Kind: OpLatencyTxRow, Flag: ranCode, Gas: intrinsicGas - untimedGas}, elapsed-inside, reads)
+		rows.UntimedGas = untimedGas
+		t.in.opLatencyDoneTxRows.Release()
+		t.in.opLatencyDoneTxRows, t.in.opLatencyTxRows = rows, nil
 	}
-	opLatency.sideMu.Unlock()
 	t.Discard()
 }
 
 // Discard ends profiling a transaction without recording it, as for one that
-// was not applied after all. Its time is still cut out of any [OpLatencyTask]
-// under way. [OpLatencyTx.End] calls it.
+// was not applied after all, and drops its tally. Its time is still cut out of
+// any [OpLatencyTask] under way. [OpLatencyTx.End] calls it.
 func (t OpLatencyTx) Discard() {
 	opLatencyBookkeeping()
+	// The tally of a transaction that End recorded was already handed over.
+	t.in.opLatencyTxRows.Release()
+	t.in.opLatencyTxRows = nil
 	t.in.opLatencyAppliedTxs++
 	// The time goes last, so that nothing but adding it up follows the clock
 	// read.
 	t.in.opLatencyAppliedNanos += opLatencyNow() - t.cut
-}
-
-// OpLatencyUntimedTxGas returns how many recorded transactions were charged
-// intrinsic gas for work done outside their application, and how much of it in
-// all; see [OpLatencyTx.End]. That gas is left out of [OpLatencyTxStats].
-func OpLatencyUntimedTxGas() (txs, gas uint64) {
-	opLatency.sideMu.Lock()
-	defer opLatency.sideMu.Unlock()
-	return opLatency.untimedTxs, opLatency.untimedGas
-}
-
-// OpLatencyTxStat summarises the time spent outside the interpreter loop by
-// the recorded transactions with the same IntrinsicGas that either all did or
-// all did not run code.
-type OpLatencyTxStat struct {
-	// IntrinsicGas is the intrinsic gas the transactions were charged, less
-	// any that pays for work done outside them; see [OpLatencyTx.End].
-	IntrinsicGas uint64
-	// RanCode reports whether the transactions ran any code: whether they
-	// called an account with code, created a contract with init code, or
-	// called a precompile that called back into an account with code.
-	RanCode bool
-	// Count is the number of transactions summarised.
-	Count uint64
-	// Mean is the average latency in nanoseconds.
-	Mean float64
-	// StdDev is the sample standard deviation of the latency in nanoseconds:
-	// the square root of the unbiased sample variance. It is zero when Count
-	// is 1.
-	StdDev float64
-	// Reads is the average number of clock reads that a sample includes; see
-	// [OpLatencyStat.Reads].
-	Reads float64
-}
-
-// OpLatencyTxStats returns the transaction-level latency summary recorded so
-// far, ordered with the transactions that ran no code first, and then by
-// [OpLatencyTxStat.IntrinsicGas]. It is safe to call while EVMs are running.
-func OpLatencyTxStats() []OpLatencyTxStat {
-	moments := snapshotOpLatencySide(&opLatency.tx)
-	out := make([]OpLatencyTxStat, 0, len(moments))
-	for k, m := range moments {
-		out = append(out, OpLatencyTxStat{
-			IntrinsicGas: k.intrinsicGas,
-			RanCode:      k.ranCode,
-			Count:        m.count,
-			Mean:         m.mean(),
-			StdDev:       math.Sqrt(m.variance()),
-			Reads:        m.meanReads(),
-		})
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].RanCode != out[j].RanCode {
-			return !out[i].RanCode
-		}
-		return out[i].IntrinsicGas < out[j].IntrinsicGas
-	})
-	return out
 }
 
 // Parallel executors' task profiling.
@@ -592,9 +278,10 @@ func OpLatencyTxStats() []OpLatencyTxStat {
 // workers, and does more besides: an execute task prepares the transaction's
 // state and execution context, and a validate task checks what the
 // transaction read and commits what it wrote. The executor's schedule prices
-// that work at a constant per task, and its time is summarised per kind of
-// task against that constant, the time spent applying transactions (see
-// [OpLatencyTx]) excluded.
+// that work at a constant per task, and its time is recorded per kind of task
+// against that constant, the time spent applying transactions (see
+// [OpLatencyTx]) excluded, with the rows of the transaction that the task was
+// for.
 
 // OpLatencyTaskKind identifies the kind of a parallel executor's task.
 type OpLatencyTaskKind uint8
@@ -606,11 +293,6 @@ const (
 	// executing it again if it read stale state.
 	OpLatencyValidateTask
 )
-
-type opLatencyTaskKey struct {
-	kind OpLatencyTaskKind
-	gas  uint64
-}
 
 // An OpLatencyTask times one task of a parallel executor's worker, less the
 // time spent in it applying transactions, which is recorded on its own (see
@@ -665,68 +347,25 @@ func (t *OpLatencyTask) Resume() {
 	t.paused += opLatencyNow()
 }
 
-// End records one sample of a task of the given kind, keyed by the gas that
-// the task's own work is priced at, such as what the executor's schedule
-// allots it. The sample is the time elapsed
+// End adds one sample of a task of the given kind to rows, the tally of the
+// transaction that the task was for, if not nil, keyed by the gas that the
+// task's own work is priced at, such as what the executor's schedule allots
+// it; see [OpLatencyTxRows]. The sample is the time elapsed
 // since [EVM.BeginOpLatencyTask] less the time paused and the time spent
 // applying transactions.
 //
 // Like an instruction's, the sample includes measurement overhead: about one
 // clock read, and one more for each pause and each transaction applied; see
-// [OpLatencyTaskStat.Reads].
-func (t *OpLatencyTask) End(kind OpLatencyTaskKind, gas uint64) {
+// [OpLatencyTxRowSample].
+func (t *OpLatencyTask) End(kind OpLatencyTaskKind, gas uint64, rows *OpLatencyTxRows) {
 	if t.in == nil {
 		return
 	}
 	end := opLatencyNow()
 	applied := t.in.opLatencyAppliedNanos - t.applied
+	nanos := end - t.start - t.paused - applied
 	reads := 1 + t.pauses + t.in.opLatencyAppliedTxs - t.appliedTxs
-	opLatency.sideMu.Lock()
-	recordOpLatencySide(&opLatency.task, opLatencyTaskKey{kind, gas}, end-t.start-t.paused-applied, reads)
-	opLatency.sideMu.Unlock()
-}
-
-// OpLatencyTaskStat summarises the time that parallel executors' tasks of the
-// same kind and gas took, less the time spent in them applying transactions.
-type OpLatencyTaskStat struct {
-	Kind OpLatencyTaskKind
-	// Gas is the gas that the tasks' own work is priced at; see
-	// [OpLatencyTask.End].
-	Gas uint64
-	// Count is the number of tasks summarised.
-	Count uint64
-	// Mean is the average latency in nanoseconds.
-	Mean float64
-	// StdDev is the sample standard deviation of the latency in nanoseconds.
-	// It is zero when Count is 1.
-	StdDev float64
-	// Reads is the average number of clock reads that a sample includes; see
-	// [OpLatencyStat.Reads].
-	Reads float64
-}
-
-// OpLatencyTaskStats returns the task latency summary recorded so far,
-// ordered by kind and then gas. It is safe to call while EVMs are running.
-func OpLatencyTaskStats() []OpLatencyTaskStat {
-	moments := snapshotOpLatencySide(&opLatency.task)
-	out := make([]OpLatencyTaskStat, 0, len(moments))
-	for k, m := range moments {
-		out = append(out, OpLatencyTaskStat{
-			Kind:   k.kind,
-			Gas:    k.gas,
-			Count:  m.count,
-			Mean:   m.mean(),
-			StdDev: math.Sqrt(m.variance()),
-			Reads:  m.meanReads(),
-		})
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Kind != out[j].Kind {
-			return out[i].Kind < out[j].Kind
-		}
-		return out[i].Gas < out[j].Gas
-	})
-	return out
+	rows.add(OpLatencyRow{Kind: OpLatencyTaskRow, Task: kind, Gas: gas}, nanos, reads)
 }
 
 // Precompile and code deposit profiling.
@@ -740,12 +379,6 @@ func OpLatencyTaskStats() []OpLatencyTaskStat {
 // to a precompile that end out of gas, which burn all of the gas supplied,
 // whether the precompile could not pay for itself, ran out while running, or
 // returned the out-of-gas error of a call it made back into the EVM.
-
-type opLatencyPrecompileKey struct {
-	addr     common.Address
-	gas      uint64
-	outOfGas bool
-}
 
 // An opLatencySide times work that is recorded on its own rather than as part
 // of the instruction or transaction that does it: a precompile call or a code
@@ -761,7 +394,7 @@ type opLatencyPrecompileKey struct {
 // The work's sample spans the second and third reads, and the time from the
 // first to the fourth is cut out of the sample of whatever made the work. The
 // rest of what the profiler does for the work, such as saving and restoring
-// the tallies of whatever made it and recording the work's sample, falls
+// the accumulated times of whatever made it and recording the work's sample, falls
 // between the first two reads or the last two, and so in neither sample. Little
 // else falls in the sample of whatever made the work: the check of whether to
 // time it, saving registers for the first read and, after the fourth, adding
@@ -781,7 +414,7 @@ type opLatencySide struct {
 // It is small enough to be inlined, as it is in the sample of whatever makes
 // the work.
 func (in *EVMInterpreter) opLatencySideOn() bool {
-	return in.opLatency != nil || opLatency.enabled.Load()
+	return in.opLatencyFrame || opLatency.enabled.Load()
 }
 
 // beginOpLatencySide starts timing work to be recorded on its own, once
@@ -791,7 +424,7 @@ func (in *EVMInterpreter) opLatencySideOn() bool {
 // read that beginOpLatencySide takes last.
 func (in *EVMInterpreter) beginOpLatencySide(cut int64) opLatencySide {
 	opLatencyBookkeeping()
-	s := opLatencySide{in: in, cut: cut, inFrame: in.opLatency != nil}
+	s := opLatencySide{in: in, cut: cut, inFrame: in.opLatencyFrame}
 	if s.inFrame {
 		// A stateful precompile can call back into the EVM. Collect the time of
 		// the frames and precompile runs nested in the work, as an instruction
@@ -800,7 +433,7 @@ func (in *EVMInterpreter) beginOpLatencySide(cut int64) opLatencySide {
 		s.outerReads, in.opLatencyChildReads = in.opLatencyChildReads, 0
 	} else {
 		// Outside the loop, the frames nested in the work are top-level
-		// frames, and the precompile runs nested in it add to the same tallies.
+		// frames, and the precompile runs nested in it add to the same totals.
 		s.outer, s.outerReads = in.opLatencyRootNanos, in.opLatencyRootReads
 	}
 	// Collect the gas of the calls that the work makes back into the EVM.
@@ -866,107 +499,14 @@ func (s opLatencySide) recordPrecompile(end int64, addr common.Address, supplied
 		gas = supplied
 	}
 	gas -= min(gas, s.in.opLatencyNestedGas)
-	opLatency.sideMu.Lock()
-	recordOpLatencySide(&opLatency.precompile, opLatencyPrecompileKey{addr, gas, outOfGas}, nanos, reads)
-	opLatency.sideMu.Unlock()
+	s.in.opLatencyTxRows.add(OpLatencyRow{Kind: OpLatencyPrecompileRow, Flag: outOfGas, Addr: addr, Gas: gas}, nanos, reads)
 }
 
 // recordCodeDeposit records a code deposit that ended at end, a clock read
 // taken as soon as the code was stored, and consumed gas.
 func (s opLatencySide) recordCodeDeposit(end int64, gas uint64) {
 	nanos, reads := s.latency(end)
-	opLatency.sideMu.Lock()
-	recordOpLatencySide(&opLatency.codeDeposit, gas, nanos, reads)
-	opLatency.sideMu.Unlock()
-}
-
-// OpLatencyPrecompileStat summarises every recorded call to one precompile
-// that consumed the same gas, and either did or did not run out of gas.
-type OpLatencyPrecompileStat struct {
-	Address common.Address
-	// Gas is the gas the precompile consumed or, if OutOfGas, the gas
-	// supplied to it, all of which was lost to the caller. Either way it
-	// excludes the gas of any calls that a stateful precompile made back into
-	// the EVM.
-	Gas uint64
-	// OutOfGas reports whether the call ended with an error that is
-	// [ErrOutOfGas]: the precompile was supplied with less gas than it
-	// requires, and so did not run, ran out while running, or returned such an
-	// error from a call it made back into the EVM.
-	OutOfGas bool
-	// Count is the number of calls summarised.
-	Count uint64
-	// Mean is the average latency in nanoseconds, excluding the call frames
-	// and precompile runs of any calls that a stateful precompile made back
-	// into the EVM, though not the making of those calls.
-	Mean float64
-	// StdDev is the sample standard deviation of the latency in nanoseconds.
-	// It is zero when Count is 1.
-	StdDev float64
-	// Reads is the average number of clock reads that a sample includes; see
-	// [OpLatencyStat.Reads].
-	Reads float64
-}
-
-// OpLatencyPrecompileStats returns the precompile calls recorded so far,
-// ordered by address, with the calls that ran out of gas after the others, and
-// then by gas. It is safe to call while EVMs are running.
-func OpLatencyPrecompileStats() []OpLatencyPrecompileStat {
-	moments := snapshotOpLatencySide(&opLatency.precompile)
-	out := make([]OpLatencyPrecompileStat, 0, len(moments))
-	for k, m := range moments {
-		out = append(out, OpLatencyPrecompileStat{
-			Address:  k.addr,
-			Gas:      k.gas,
-			OutOfGas: k.outOfGas,
-			Count:    m.count,
-			Mean:     m.mean(),
-			StdDev:   math.Sqrt(m.variance()),
-			Reads:    m.meanReads(),
-		})
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if c := bytes.Compare(out[i].Address[:], out[j].Address[:]); c != 0 {
-			return c < 0
-		}
-		if out[i].OutOfGas != out[j].OutOfGas {
-			return !out[i].OutOfGas
-		}
-		return out[i].Gas < out[j].Gas
-	})
-	return out
-}
-
-// OpLatencyCodeDepositStat summarises every recorded deposit of a created
-// contract's code that consumed the same gas: 200 per byte of code.
-type OpLatencyCodeDepositStat struct {
-	Gas, Count uint64
-	// Mean is the average latency in nanoseconds.
-	Mean float64
-	// StdDev is the sample standard deviation of the latency in nanoseconds.
-	// It is zero when Count is 1.
-	StdDev float64
-	// Reads is the average number of clock reads that a sample includes; see
-	// [OpLatencyStat.Reads].
-	Reads float64
-}
-
-// OpLatencyCodeDepositStats returns the code deposits recorded so far, ordered
-// by gas. It is safe to call while EVMs are running.
-func OpLatencyCodeDepositStats() []OpLatencyCodeDepositStat {
-	moments := snapshotOpLatencySide(&opLatency.codeDeposit)
-	out := make([]OpLatencyCodeDepositStat, 0, len(moments))
-	for gas, m := range moments {
-		out = append(out, OpLatencyCodeDepositStat{
-			Gas:    gas,
-			Count:  m.count,
-			Mean:   m.mean(),
-			StdDev: math.Sqrt(m.variance()),
-			Reads:  m.meanReads(),
-		})
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Gas < out[j].Gas })
-	return out
+	s.in.opLatencyTxRows.add(OpLatencyRow{Kind: OpLatencyCodeDepositRow, Gas: gas}, nanos, reads)
 }
 
 // Calls and creations that cannot pay for themselves.
@@ -990,25 +530,6 @@ func opLatencyCallOutOfGas(op OpCode, err error) bool {
 	return false
 }
 
-// recordOpLatencyCallOutOfGas records a call- or create-family instruction op
-// that could not pay for itself, which took nanos to find out, and whose frame
-// had gas left.
-func recordOpLatencyCallOutOfGas(op OpCode, gas uint64, nanos int64) {
-	opLatency.sideMu.Lock()
-	defer opLatency.sideMu.Unlock()
-	recordOpLatencySide(&opLatency.callOutOfGas, opLatencyKey{op, gas}, nanos, 1)
-}
-
-// OpLatencyCallOutOfGasStats returns the call- and create-family instructions
-// recorded so far that could not pay for themselves, ordered by opcode and then
-// gas. Gas is all the gas that the instruction's frame had left when the
-// instruction began, which the failure burned, and the latency is that of
-// finding out. They are not part of [OpLatencyStats]. It is safe to call while
-// EVMs are running.
-func OpLatencyCallOutOfGasStats() []OpLatencyStat {
-	return opLatencySideStats(&opLatency.callOutOfGas)
-}
-
 // Creations that find their address taken.
 //
 // A CREATE or CREATE2 whose new contract's address already has a nonce or code
@@ -1021,50 +542,9 @@ func OpLatencyCallOutOfGasStats() []OpLatencyStat {
 // own. A transaction's own creation, which no instruction makes, is not
 // recorded.
 func (in *EVMInterpreter) opLatencyCollided(gas uint64) {
-	if in.opLatency != nil {
+	if in.opLatencyFrame {
 		in.opLatencyCollision, in.opLatencyCollisionGas = true, gas
 	}
-}
-
-// recordOpLatencyCollision records a creation instruction op that found its
-// address taken, which took nanos, including reads clock reads, and cost its
-// frame gas in all.
-func recordOpLatencyCollision(op OpCode, gas uint64, nanos int64, reads uint64) {
-	opLatency.sideMu.Lock()
-	defer opLatency.sideMu.Unlock()
-	recordOpLatencySide(&opLatency.createCollision, opLatencyKey{op, gas}, nanos, reads)
-}
-
-// OpLatencyCreateCollisionStats returns the CREATE and CREATE2 instructions
-// recorded so far that found their address taken, ordered by opcode and then
-// gas. Gas is the gas the instruction was charged plus the gas it burned. They
-// are not part of [OpLatencyStats]. It is safe to call while EVMs are running.
-func OpLatencyCreateCollisionStats() []OpLatencyStat {
-	return opLatencySideStats(&opLatency.createCollision)
-}
-
-// opLatencySideStats returns the statistics of the instructions recorded in
-// *m, ordered by opcode and then gas.
-func opLatencySideStats(m *map[opLatencyKey]*opLatencyMoments) []OpLatencyStat {
-	moments := snapshotOpLatencySide(m)
-	out := make([]OpLatencyStat, 0, len(moments))
-	for k, m := range moments {
-		out = append(out, OpLatencyStat{
-			Op:     k.op,
-			Gas:    k.gas,
-			Count:  m.count,
-			Mean:   m.mean(),
-			StdDev: math.Sqrt(m.variance()),
-			Reads:  m.meanReads(),
-		})
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Op != out[j].Op {
-			return out[i].Op < out[j].Op
-		}
-		return out[i].Gas < out[j].Gas
-	})
-	return out
 }
 
 // opLatencyStipend returns the stipend that op, about to execute with stack,
@@ -1080,10 +560,12 @@ func opLatencyStipend(op OpCode, stack *Stack, readOnly bool) uint64 {
 }
 
 // OpLatencyClockOverhead measures the cost in nanoseconds of one read of the
-// clock used for profiling. Every recorded latency includes approximately this
-// much measurement overhead, which dominates the cheapest opcodes; subtract it
-// from the reported means to estimate the true cost. It does not affect the
-// standard deviation beyond the clock's own jitter.
+// clock used for profiling. Every measured latency includes about this much
+// measurement overhead per clock read it includes, which dominates the
+// cheapest opcodes; pass it to [SetOpLatencyClockReadNanos] to have it
+// subtracted from every sample. The overhead adds little to a row's standard
+// deviation beyond the clock's own jitter, except in rows whose samples
+// include different numbers of reads.
 //
 // The measurement takes about 100ms. It reports the fastest of many batches of
 // reads, because a single short burst on a core that has been idle is several
