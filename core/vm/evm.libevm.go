@@ -160,40 +160,50 @@ func (evm *EVM) ConsumeTopLevelGas(gas uint64) {
 	evm.topLevelGasConsumed.addShared(gas)
 }
 
-// SplitGasCost opts this EVM into splitting the gas cost of SSTORE and
-// LOG0-LOG4 between clock gas and deferred gas. It is meant for parallel
-// executors that use [EVM.TopLevelGasConsumed] as a clock that should track
-// the time spent executing: these opcodes charge far more gas than the work
-// they do during execution takes, because most of their price pays for work
-// that happens outside execution.
+// SplitGasCost opts this EVM into splitting the gas cost of SSTORE,
+// LOG0-LOG4 and code deposits between clock gas and deferred gas. It is meant
+// for parallel executors that use [EVM.TopLevelGasConsumed] as a clock that
+// should track the time spent executing: these charge far more gas than the
+// work they do during execution takes, because most of their price pays for
+// work that happens outside execution.
 //
-// Once enabled, each of these opcodes advances TopLevelGasConsumed by its
-// clock gas only, and whatever remains of its price is added to
+// Once enabled, each of them advances TopLevelGasConsumed by its clock gas
+// only, and whatever remains of its price is added to
 // [EVM.DeferredTopLevelGas]. The clock gas is:
 //
-//   - SSTORE: what an SLOAD of the same slot would cost. If the slot is cold
-//     (EIP-2929), that is what the SSTORE is charged for the cold access,
-//     which is the price of a cold SLOAD: pricing an SSTORE reads the slot,
-//     and reading a slot the transaction has not touched yet is work done
-//     during execution. If the slot is warm, it is the price of a warm SLOAD,
+//   - SSTORE: three times what an SLOAD of the same slot would cost (see
+//     [sstoreClockGas]), or the SSTORE's price if that is less. If the slot is
+//     cold (EIP-2929), an SLOAD costs what the SSTORE is charged for the cold
+//     access, the price of a cold SLOAD: pricing an SSTORE reads the slot, and
+//     reading a slot the transaction has not touched yet is work done during
+//     execution. If the slot is warm, it is the price of a warm SLOAD,
 //     [params.WarmStorageReadCostEIP2929]. The rest pays for trie work done
 //     after the block has executed. On a fork without EIP-2929 no slot counts
-//     as cold, and every SSTORE advances the clock by that same warm price.
+//     as cold, and every SSTORE advances the clock by three warm SLOADs.
 //   - LOGn: the memory expansion it causes, plus a calibrated estimate of the
 //     time it takes to build the log (see [logClockGas]). The rest pays for
 //     topics and data that are hashed into receipts and blooms and kept by
 //     nodes, none of which happens while the LOG executes.
+//   - The deposit of a created contract's code: 0.6% of its price (see
+//     [codeDepositClockGas]). The rest pays for writing the code to the
+//     database after the block has executed.
+//
+// A caller that charges gas outside the interpreter, such as a transaction's
+// intrinsic gas, splits it the same way with [EVM.ConsumeSplitTopLevelGas].
 //
 // The two counters together therefore always advance by the full price of
-// the opcode. With [AlignSchedulerGasWithExecutionTime] off, that is exactly
-// as much as TopLevelGasConsumed alone advances by without deferral, so a
-// caller can still account for all of the gas; it just chooses when.
+// the opcode or deposit. With [AlignSchedulerGasWithExecutionTime] off, that
+// is exactly as much as TopLevelGasConsumed alone advances by without
+// deferral, so a caller can still account for all of the gas; it just chooses
+// when.
 //
-// Consensus gas is unaffected: the full cost of the opcode is still deducted
-// from the executing contract, so gas left, refunds and receipts do not change.
+// Consensus gas is unaffected: the full cost of the opcode or deposit is still
+// deducted from the executing contract, so gas left, refunds and receipts do
+// not change.
 //
 // Deferral takes precedence over AlignSchedulerGasWithExecutionTime for SSTORE
-// and does not change how any opcode other than SSTORE and LOGn is accounted.
+// and does not change how any opcode other than SSTORE and LOGn is accounted,
+// beyond the code deposit that ends a successful CREATE or CREATE2.
 // That knob on its own makes an SSTORE advance TopLevelGasConsumed by a fixed
 // scheduler-accounting amount, which can be less or more than its price and is
 // not what the two counters add up to under deferral.
@@ -204,17 +214,50 @@ func (evm *EVM) SplitGasCost() {
 	evm.splitGasCost = true
 }
 
-// DeferredTopLevelGas returns the cumulative gas that SSTOREs and LOGs executed
-// by this EVM charged without advancing [EVM.TopLevelGasConsumed]. It is always
-// zero unless [EVM.SplitGasCost] has been called. Like TopLevelGasConsumed it
-// never decreases and persists across Reset.
+// SplitsGasCost reports whether [EVM.SplitGasCost] has been called.
+func (evm *EVM) SplitsGasCost() bool {
+	return evm.splitGasCost
+}
+
+// ConsumeSplitTopLevelGas accounts for gas charged outside the interpreter,
+// such as a transaction's intrinsic gas, of which clock is work done during
+// execution. On an EVM that splits gas cost it advances
+// [EVM.TopLevelGasConsumed] by clock, or by gas if that is less, and
+// [EVM.DeferredTopLevelGas] by the rest. On any other EVM it does what
+// [EVM.ConsumeTopLevelGas] does with gas.
+//
+// Like DeferredTopLevelGas it must only be called by the goroutine that runs
+// the EVM.
+func (evm *EVM) ConsumeSplitTopLevelGas(gas, clock uint64) {
+	if !evm.splitGasCost {
+		evm.ConsumeTopLevelGas(gas)
+		return
+	}
+	clock = min(gas, clock)
+	evm.topLevelGasConsumed.addShared(clock)
+	evm.deferredTopLevelGas += gas - clock
+}
+
+// IsPrecompile reports whether a call to addr would run a precompiled
+// contract, rather than any code at addr, under the EVM's rules.
+func (evm *EVM) IsPrecompile(addr common.Address) bool {
+	_, ok := evm.precompile(addr)
+	return ok
+}
+
+// DeferredTopLevelGas returns the cumulative gas that SSTOREs, LOGs and code
+// deposits executed by this EVM charged without advancing
+// [EVM.TopLevelGasConsumed], and that [EVM.ConsumeSplitTopLevelGas] deferred.
+// It is always zero unless [EVM.SplitGasCost] has been called. Like
+// TopLevelGasConsumed it never decreases and persists across Reset.
 //
 // Gas is deferred whenever such an opcode is charged for, whether or not its
 // effect sticks, as the gas is spent either way: it stays deferred if the frame
 // later reverts or fails, and an SSTORE or LOG that is rejected as a write
 // inside a static call defers its gas too. An opcode that is never charged,
 // because the contract cannot afford it or (for SSTORE) has too little gas left
-// for the reentrancy sentry, defers nothing.
+// for the reentrancy sentry, defers nothing; nor does a code deposit that the
+// contract cannot afford.
 //
 // Unlike TopLevelGasConsumed it is not safe for concurrent use: it must only be
 // read by the goroutine that runs the EVM, between top-level runs.
@@ -229,16 +272,32 @@ func (evm *EVM) reportClockGas(gas uint64) {
 }
 
 // chargeDeferredGas accounts for the dynamic gas of an opcode under deferred
-// gas accounting, advancing the scheduler clock by its clock gas and the
-// deferred total by the rest. The caller is responsible for deducting gas from
-// the contract.
+// gas accounting, advancing the scheduler clock by its clock gas, or by gas if
+// that is less, and the deferred total by the rest. The caller is responsible
+// for deducting gas from the contract.
 func (evm *EVM) chargeDeferredGas(gas, clock uint64) {
-	// Gas functions never report more clock gas than they charge; the cap only
-	// keeps the subtraction below from wrapping should one ever do.
+	// An SSTORE reports more clock gas than it charges when three SLOADs of
+	// its slot cost more than it does; it then advances the clock by its
+	// price and defers nothing.
 	clock = min(gas, clock)
 	// This is on the hot per-opcode path, so batch the update as UseGas does.
 	evm.topLevelGasConsumed.add(clock)
 	evm.deferredTopLevelGas += gas - clock
+}
+
+// useCodeDepositGas charges contract gas for depositing size bytes of code, as
+// [Contract.UseGas] would, and reports whether it could afford it. On an EVM
+// that splits gas cost the scheduler clock advances by the deposit's clock
+// gas only and the rest is deferred; see [EVM.SplitGasCost].
+func (evm *EVM) useCodeDepositGas(contract *Contract, gas, size uint64) bool {
+	if !evm.splitGasCost {
+		return contract.UseGas(gas)
+	}
+	if !contract.TransferGas(gas) {
+		return false
+	}
+	evm.chargeDeferredGas(gas, codeDepositClockGas(size))
+	return true
 }
 
 const (

@@ -148,11 +148,12 @@ type EVM struct {
 
 	// splitGasCost opts this EVM into deferred gas accounting (see
 	// [EVM.SplitGasCost]): an opcode whose gas function reports clock gas
-	// (SSTORE and LOG0-LOG4) then advances topLevelGasConsumed by that clock
-	// gas only, and the rest of the gas it charges accumulates in
-	// deferredTopLevelGas instead. Like topLevelGasConsumed, the deferred total
-	// is cumulative across every top-level run and survives Reset. Unlike it,
-	// it is only ever touched by the goroutine that owns the EVM.
+	// (SSTORE and LOG0-LOG4), and a code deposit, then advance
+	// topLevelGasConsumed by their clock gas only, and the rest of the gas
+	// they charge accumulates in deferredTopLevelGas instead. Like
+	// topLevelGasConsumed, the deferred total is cumulative across every
+	// top-level run and survives Reset. Unlike it, it is only ever touched by
+	// the goroutine that owns the EVM.
 	splitGasCost        bool
 	deferredTopLevelGas uint64
 	// clockGas is how much of the dynamic gas of the opcode being executed is
@@ -582,7 +583,7 @@ func (evm *EVM) createCommon(caller ContractRef, codeAndHash *codeAndHash, gas u
 	// by the error checking condition below.
 	if err == nil {
 		createDataGas := uint64(len(ret)) * params.CreateDataGas
-		if contract.UseGas(createDataGas) {
+		if evm.useCodeDepositGas(contract, createDataGas, uint64(len(ret))) { // libevm: see [EVM.SplitGasCost]
 			evm.StateDB.SetCode(address, ret)
 		} else {
 			err = ErrCodeStoreOutOfGas
