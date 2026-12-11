@@ -28,11 +28,15 @@ import (
 
 const (
 	testPush1Gas = uint64(3)
-	// What an SLOAD of a warm slot costs, and so how far an SSTORE to one
-	// advances the scheduler clock under deferral.
+	// What an SLOAD of a warm slot costs.
 	testWarmAccessGas = params.WarmStorageReadCostEIP2929
 	// What an SSTORE or SLOAD is charged for accessing a cold slot.
 	testColdAccessGas = params.ColdSloadCostEIP2929
+	// How far an SSTORE advances the scheduler clock under deferral unless its
+	// price is less: three times what an SLOAD of the slot costs, if the slot
+	// is cold and if it is warm.
+	testSStoreColdClockGas = 3 * testColdAccessGas
+	testSStoreWarmClockGas = 3 * testWarmAccessGas
 	// Setting an empty slot to a non-zero value, if the slot is warm and if it
 	// is cold.
 	testSStoreSetGas     = params.SstoreSetGasEIP2200
@@ -41,11 +45,11 @@ const (
 	testSStoreNoopGas = params.WarmStorageReadCostEIP2929
 
 	// How the price of setting an empty slot splits under deferral. The clock
-	// advances as for an SLOAD of the slot: by the cold access charge if it is
-	// cold and by the warm access price if it is warm. The rest is deferred.
-	testSStoreColdSetTopLevelGas = testColdAccessGas
-	testSStoreColdSetDeferredGas = testSStoreColdSetGas - testColdAccessGas
-	testSStoreWarmSetDeferredGas = testSStoreSetGas - testWarmAccessGas
+	// advances as for three SLOADs of the slot, cold or warm as the slot is.
+	// The rest is deferred.
+	testSStoreColdSetTopLevelGas = testSStoreColdClockGas
+	testSStoreColdSetDeferredGas = testSStoreColdSetGas - testSStoreColdClockGas
+	testSStoreWarmSetDeferredGas = testSStoreSetGas - testSStoreWarmClockGas
 )
 
 var (
@@ -110,14 +114,15 @@ func TestSplitGasCostSplitsSStoreGas(t *testing.T) {
 	run := runDeferredSStoreCall(t, evm, caller, contractAddr, 100_000)
 	require.NoError(t, run.err)
 	require.Equal(t, 2*testPush1Gas+testSStoreColdSetGas, run.consensusGas, "the contract still pays for the SSTORE in full")
-	require.Equal(t, 2*testPush1Gas+testSStoreColdSetTopLevelGas, run.topLevelGas, "an SSTORE to a cold slot advances the scheduler clock by its cold access charge only")
+	require.Equal(t, 2*testPush1Gas+testSStoreColdSetTopLevelGas, run.topLevelGas, "an SSTORE to a cold slot advances the scheduler clock by three cold SLOADs only")
 	require.Equal(t, testSStoreColdSetDeferredGas, run.deferredGas, "the rest of the SSTORE's gas is deferred")
 }
 
-// An SSTORE advances the clock as an SLOAD of the same slot would: by the cold
-// access charge if the slot is cold, and by the price of a warm read if it is
-// warm.
-func TestSplitGasCostAdvancesClockAsSLoadWould(t *testing.T) {
+// An SSTORE advances the clock as three SLOADs of the same slot would: by
+// three times the cold access charge if the slot is cold, and by three times
+// the price of a warm read if it is warm. An SSTORE whose price is less than
+// that advances the clock by its price and defers nothing.
+func TestSplitGasCostAdvancesClockAsThreeSLoadsWould(t *testing.T) {
 	const pop = GasQuickStep
 	for name, tc := range map[string]struct {
 		code         []byte
@@ -126,28 +131,36 @@ func TestSplitGasCostAdvancesClockAsSLoadWould(t *testing.T) {
 	}{
 		"cold slot": {
 			code:         testSStoreCode,
-			wantTopLevel: 2*testPush1Gas + testColdAccessGas,
+			wantTopLevel: 2*testPush1Gas + testSStoreColdClockGas,
 			wantDeferred: testSStoreColdSetDeferredGas,
 		},
 		"slot warmed by an SLOAD": {
 			// PUSH1 0, SLOAD, POP, then the SSTORE. The SLOAD pays for the access.
 			code:         append([]byte{0x60, 0x00, 0x54, 0x50}, testSStoreCode...),
-			wantTopLevel: 3*testPush1Gas + pop + testColdAccessGas + testWarmAccessGas,
+			wantTopLevel: 3*testPush1Gas + pop + testColdAccessGas + testSStoreWarmClockGas,
 			wantDeferred: testSStoreWarmSetDeferredGas,
 		},
 		"cold slot, value unchanged": {
 			// PUSH1 0, PUSH1 0, SSTORE: writes the value the empty slot already
-			// has, which beyond the access costs what a warm read does.
+			// has, which beyond the access costs what a warm read does: less in
+			// all than three cold SLOADs.
 			code:         []byte{0x60, 0x00, 0x60, 0x00, 0x55},
-			wantTopLevel: 2*testPush1Gas + testColdAccessGas,
-			wantDeferred: testSStoreNoopGas,
+			wantTopLevel: 2*testPush1Gas + testColdAccessGas + testSStoreNoopGas,
+			wantDeferred: 0,
+		},
+		"warm slot, value unchanged": {
+			// PUSH1 0, SLOAD, POP, then PUSH1 0, PUSH1 0, SSTORE: costs what a
+			// warm read does, less than three of them.
+			code:         []byte{0x60, 0x00, 0x54, 0x50, 0x60, 0x00, 0x60, 0x00, 0x55},
+			wantTopLevel: 3*testPush1Gas + pop + testColdAccessGas + testSStoreNoopGas,
+			wantDeferred: 0,
 		},
 		"warm slot after a cold one": {
 			// PUSH1 1, SLOAD, POP warms slot 1. Then the SSTORE to slot 0, which
 			// is cold, and PUSH1 1, PUSH1 1, SSTORE to slot 1, which must not be
 			// taken for cold because the SSTORE before it was.
 			code:         append(append([]byte{0x60, 0x01, 0x54, 0x50}, testSStoreCode...), 0x60, 0x01, 0x60, 0x01, 0x55),
-			wantTopLevel: 5*testPush1Gas + pop + 2*testColdAccessGas + testWarmAccessGas,
+			wantTopLevel: 5*testPush1Gas + pop + testColdAccessGas + testSStoreColdClockGas + testSStoreWarmClockGas,
 			wantDeferred: testSStoreColdSetDeferredGas + testSStoreWarmSetDeferredGas,
 		},
 	} {
@@ -318,7 +331,8 @@ func TestSplitGasCostTakesPrecedenceOverSchedulerGasAlignment(t *testing.T) {
 }
 
 // Of the state-write opcodes, only SSTORE defers gas (LOGs do too, but they
-// are not state-write opcodes in this sense). The others must keep their
+// are not state-write opcodes in this sense, and so does a CREATE's code
+// deposit, but the init code here deposits none). The others must keep their
 // accounting, whether or not AlignSchedulerGasWithExecutionTime, which accounts
 // for them specially, is on.
 func TestSplitGasCostLeavesOtherWriteOpcodesAlone(t *testing.T) {
@@ -356,7 +370,7 @@ func TestSplitGasCostLeavesOtherWriteOpcodesAlone(t *testing.T) {
 }
 
 // Before Berlin (EIP-2929) no slot counts as cold, so every SSTORE advances the
-// clock by the price of a warm read and defers the rest. The SSTORE gas
+// clock by three times the price of a warm read and defers the rest. The SSTORE gas
 // functions of those forks report it themselves; this pins that they do.
 func TestSplitGasCostPreBerlinSStore(t *testing.T) {
 	preBerlin := func(mutate func(*params.ChainConfig)) *params.ChainConfig {
@@ -401,8 +415,8 @@ func TestSplitGasCostPreBerlinSStore(t *testing.T) {
 
 			require.Equal(t, 2*testPush1Gas+tc.setGas, want.consensusGas)
 			require.Equal(t, want.consensusGas, got.consensusGas, "consensus gas must not depend on deferral")
-			require.Equal(t, 2*testPush1Gas+testWarmAccessGas, got.topLevelGas, "the SSTORE advances the clock by a warm read")
-			require.Equal(t, tc.setGas-testWarmAccessGas, got.deferredGas, "the rest of the SSTORE's gas is deferred")
+			require.Equal(t, 2*testPush1Gas+testSStoreWarmClockGas, got.topLevelGas, "the SSTORE advances the clock by three warm reads")
+			require.Equal(t, tc.setGas-testSStoreWarmClockGas, got.deferredGas, "the rest of the SSTORE's gas is deferred")
 			require.Equal(t, want.topLevelGas, got.topLevelGas+got.deferredGas)
 		})
 	}

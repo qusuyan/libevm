@@ -23,14 +23,22 @@ import "github.com/ava-labs/libevm/params"
 // execution. Under deferred gas accounting it is all that the opcode advances
 // the scheduler clock by; see [EVM.SplitGasCost].
 
+// sstoreClockSLoads is how many SLOADs of the same slot an SSTORE takes as
+// long as during execution: per-opcode latencies measured while replaying
+// mainnet blocks put an SSTORE at 1.8 to 3.6 times an SLOAD of a slot that is
+// as cold or as warm, depending on what it writes.
+const sstoreClockSLoads = 3
+
 // sstoreClockGas returns the clock gas of an SSTORE that is charged
-// coldAccessGas for accessing a cold slot (zero if the slot is warm): what an
-// SLOAD of the same slot would cost.
+// coldAccessGas for accessing a cold slot (zero if the slot is warm):
+// sstoreClockSLoads times what an SLOAD of the same slot would cost. That can
+// be more than a cheap SSTORE is charged in all; [EVM.chargeDeferredGas] caps
+// it at the price.
 func sstoreClockGas(coldAccessGas uint64) uint64 {
 	if coldAccessGas != 0 {
-		return coldAccessGas
+		return sstoreClockSLoads * coldAccessGas
 	}
-	return params.WarmStorageReadCostEIP2929
+	return sstoreClockSLoads * params.WarmStorageReadCostEIP2929
 }
 
 // Calibration of LOG clock gas, from per-opcode latencies measured while
@@ -52,4 +60,19 @@ const (
 func logClockGas(memoryExpansionGas, n, size uint64) uint64 {
 	// Cannot overflow: the LOG's own price, which is larger, did not.
 	return memoryExpansionGas + logClockBaseGas + n*logClockTopicGas + toWordSize(size)*logClockDataWordGas
+}
+
+// Calibration of code deposit clock gas. Depositing code during execution only
+// hands it to the state, which hashes it; writing it to the database, which
+// most of the price of params.CreateDataGas a byte pays for, happens after the
+// block has executed. Measured while replaying mainnet blocks, a deposit takes
+// about 0.04ns per gas of its price, under 0.5% of it at the median ns/gas
+// across opcodes; the clock gas is 0.6% of the price, 1.2 gas a byte.
+const codeDepositClockGasPerFiveBytes = 6
+
+// codeDepositClockGas returns the clock gas of depositing size bytes of code,
+// rounded up. It never exceeds what the deposit is charged.
+func codeDepositClockGas(size uint64) uint64 {
+	// Cannot overflow: no gas limit pays for code anywhere near that large.
+	return (size*codeDepositClockGasPerFiveBytes + 4) / 5
 }
