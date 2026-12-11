@@ -588,9 +588,16 @@ func (evm *EVM) createCommon(caller ContractRef, codeAndHash *codeAndHash, gas u
 		if evm.useCodeDepositGas(contract, createDataGas, uint64(len(ret))) { // libevm: see [EVM.SplitGasCost]
 			if in := evm.interpreter; in.opLatencySideOn() {
 				// Code deposits are profiled on their own; see [opLatencySide].
+				// Under deferred gas accounting a deposit is recorded against
+				// the gas it advances the scheduler clock by, as an SSTORE or
+				// LOG is.
+				depositGas := createDataGas
+				if evm.splitGasCost {
+					depositGas = min(createDataGas, codeDepositClockGas(uint64(len(ret))))
+				}
 				s := in.beginOpLatencySide(opLatencyNow())
 				evm.StateDB.SetCode(address, ret)
-				s.recordCodeDeposit(opLatencyNow(), createDataGas)
+				s.recordCodeDeposit(opLatencyNow(), depositGas)
 				s.exclude()
 			} else {
 				evm.StateDB.SetCode(address, ret)
