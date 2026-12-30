@@ -166,8 +166,9 @@ const (
 	cacheLineBytes             = 64
 )
 
-// topLevelGasTracker accumulates a worker EVM's cumulative scheduler-accounting
-// gas. `shared` is sampled concurrently by OTHER workers' schedulers (the
+// topLevelGasTracker accumulates a worker EVM's cumulative top-level gas (see
+// [EVM.TopLevelGasConsumed]) and publishes it to other workers in batches.
+// `shared` is sampled concurrently by OTHER workers' schedulers (the
 // gas-ordering signal); `local` is private to the owning worker's goroutine and
 // flushed into `shared` in batches — every schedulerGasFlushThreshold gas and at
 // the end of each top-level run. `shared` is isolated on its own cache line by

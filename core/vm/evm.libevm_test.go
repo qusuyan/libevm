@@ -700,17 +700,7 @@ func TestTopLevelGasProgressForNestedCreateAddressCollision(t *testing.T) {
 	assertTopLevelRunDelta(t, evm, startConsumed, gasLimit, leftOverGas)
 }
 
-// withAlignSchedulerGas enables the scheduler-gas alignment knob for the
-// duration of the test and restores it on cleanup.
-func withAlignSchedulerGas(t *testing.T) {
-	t.Helper()
-	prev := AlignSchedulerGasWithExecutionTime
-	AlignSchedulerGasWithExecutionTime = true
-	t.Cleanup(func() { AlignSchedulerGasWithExecutionTime = prev })
-}
-
 func TestTopLevelGasProgressForNestedCreate2AddressCollision(t *testing.T) {
-	withAlignSchedulerGas(t)
 	initCode := mustDecodeHex(t, "60015060025060006000f3")
 	initOffset := byte(17)
 	parentCode := append(
@@ -739,33 +729,7 @@ func TestTopLevelGasProgressForNestedCreate2AddressCollision(t *testing.T) {
 	_, leftOverGas, err := evm.Call(AccountRef(caller), contractAddr, nil, gasLimit, uint256.NewInt(0))
 	require.NoError(t, err)
 
-	// CREATE2 is an executionWriteOp: its dynamic gas (keccak address-hash cost)
-	// is replaced by schedulerAccountingGas in topLevel. Re-run with alignment
-	// off to obtain the dynamic-inclusive baseline (topLevel == gasConsumed)
-	// and verify topLevel(aligned) = topLevel(off) - dynamic + schedulerAccountingGas.
-	gasConsumed := gasLimit - leftOverGas
-	topLevelDelta := evm.TopLevelGasConsumed() - startConsumed
-
-	AlignSchedulerGasWithExecutionTime = false
-	statedb2, evm2, caller2, contractAddr2 := newTestEVMWithCode(t, parentCode, nil)
-	statedb2.CreateAccount(collisionAddr)
-	statedb2.SetNonce(collisionAddr, 1)
-	start2 := evm2.TopLevelGasConsumed()
-	_, leftOverGas2, err := evm2.Call(AccountRef(caller2), contractAddr2, nil, gasLimit, uint256.NewInt(0))
-	require.NoError(t, err)
-	AlignSchedulerGasWithExecutionTime = true
-	gasConsumed2 := gasLimit - leftOverGas2
-	topLevel2 := evm2.TopLevelGasConsumed() - start2
-
-	require.Equal(t, gasConsumed, gasConsumed2,
-		"consensus gas must not depend on the scheduler-alignment knob")
-	require.Equal(t, gasConsumed2, topLevel2,
-		"with alignment off, topLevel must equal gasConsumed for the same program")
-	const create2SchedGas = uint64(4 * params.WarmStorageReadCostEIP2929)
-	create2Dynamic := topLevel2 - topLevelDelta + create2SchedGas
-	require.Equal(t, gasConsumed-create2Dynamic+create2SchedGas, topLevelDelta,
-		"aligned topLevel must equal gasConsumed minus CREATE2 dynamic gas plus schedulerAccountingGas")
-	require.Greater(t, topLevelDelta, uint64(0), "scheduler delta must be positive")
+	assertTopLevelRunDelta(t, evm, startConsumed, gasLimit, leftOverGas)
 }
 
 func TestTopLevelGasProgressForFailedNestedCall(t *testing.T) {
@@ -837,113 +801,13 @@ func TestConsumeTopLevelGasConsumedAccumulatesWithExecutionGas(t *testing.T) {
 		"execution gas should accumulate on top of manually-added delta")
 }
 
-// TestExecutionWriteOpSSTOREChargesSchedulerAccountingGas verifies that the
-// SSTORE opcode charges its schedulerAccountingGas constant to the scheduler
-// clock rather than its full consensus dynamic cost.
-func TestExecutionWriteOpSSTOREChargesSchedulerAccountingGas(t *testing.T) {
-	withAlignSchedulerGas(t)
-	// PUSH1 1, PUSH1 0, SSTORE, STOP — sets storage[0] = 1.
-	code := []byte{0x60, 0x01, 0x60, 0x00, 0x55, 0x00}
-	statedb, evm, caller, contractAddr := newTestEVMWithCode(t, code, nil)
-	// EIP-2929 requires caller and target in the access list before SSTORE.
-	statedb.AddAddressToAccessList(caller)
-	statedb.AddAddressToAccessList(contractAddr)
-
-	const gasLimit = uint64(100_000)
-	startConsumed := evm.TopLevelGasConsumed()
-	_, leftOverGas, err := evm.Call(AccountRef(caller), contractAddr, nil, gasLimit, uint256.NewInt(0))
-	require.NoError(t, err)
-
-	gasConsumed := gasLimit - leftOverGas
-	topLevelDelta := evm.TopLevelGasConsumed() - startConsumed
-
-	// 2×PUSH1 (3 gas each) contribute normally to both clocks.
-	// SSTORE contributes schedulerAccountingGas (= 4*WarmStorageReadCostEIP2929)
-	// to topLevel, not its larger consensus dynamic cost.
-	const (
-		push1Gas       = uint64(3)
-		sstoreSchedGas = uint64(4 * params.WarmStorageReadCostEIP2929)
-	)
-	wantTopLevel := 2*push1Gas + sstoreSchedGas
-	require.Equal(t, wantTopLevel, topLevelDelta,
-		"SSTORE must contribute schedulerAccountingGas to topLevelGasConsumed, not full dynamic cost")
-	require.Greater(t, gasConsumed, topLevelDelta,
-		"consensus gas must exceed scheduler gas when cold SSTORE dynamic cost > schedulerAccountingGas")
-}
-
-// TestExecutionWriteOpCREATEExcludesDynamicGas verifies that the CREATE opcode
-// charges only its constantGas to the scheduler clock; its dynamic gas (memory
-// expansion and initcode word cost) is excluded from topLevelGasConsumed.
-func TestExecutionWriteOpCREATEExcludesDynamicGas(t *testing.T) {
-	withAlignSchedulerGas(t)
-	// CREATE with non-empty initcode to force non-zero dynamic gas.
-	// initCode: STOP (1 byte). initOffset is placed at byte 15.
-	initCode := []byte{0x00}
-	initOffset := byte(15)
-	parentCode := append(
-		[]byte{
-			0x60, byte(len(initCode)), // PUSH1 size
-			0x60, initOffset, // PUSH1 offset
-			0x60, 0x00, // PUSH1 value
-			0x39,                      // CODECOPY
-			0x60, byte(len(initCode)), // PUSH1 size
-			0x60, 0x00, // PUSH1 offset
-			0x60, 0x00, // PUSH1 value
-			0xf0, // CREATE
-			0x00, // STOP
-		},
-		initCode...,
-	)
-
-	_, evm, caller, contractAddr := newTestEVMWithCode(t, parentCode, nil)
-
-	const gasLimit = uint64(200_000)
-	startConsumed := evm.TopLevelGasConsumed()
-	_, leftOverGas, err := evm.Call(AccountRef(caller), contractAddr, nil, gasLimit, uint256.NewInt(0))
-	require.NoError(t, err)
-
-	gasConsumed := gasLimit - leftOverGas
-	topLevelDelta := evm.TopLevelGasConsumed() - startConsumed
-
-	// In aligned mode, CREATE's dynamic gas (memory expansion + initcode word
-	// cost) is excluded from topLevel and replaced by schedulerAccountingGas.
-	// So topLevelDelta differs from gasConsumed by exactly
-	// (schedulerAccountingGas - dynamicGas(CREATE)). Re-run with the alignment
-	// knob off to obtain the dynamic-inclusive baseline (where topLevel ==
-	// gasConsumed) and verify the delta.
-	AlignSchedulerGasWithExecutionTime = false
-	_, evm2, caller2, contractAddr2 := newTestEVMWithCode(t, parentCode, nil)
-	start2 := evm2.TopLevelGasConsumed()
-	_, leftOverGas2, err := evm2.Call(AccountRef(caller2), contractAddr2, nil, gasLimit, uint256.NewInt(0))
-	require.NoError(t, err)
-	AlignSchedulerGasWithExecutionTime = true
-	gasConsumed2 := gasLimit - leftOverGas2
-	topLevel2 := evm2.TopLevelGasConsumed() - start2
-
-	require.Equal(t, gasConsumed, gasConsumed2,
-		"consensus gas must not depend on the scheduler-alignment knob")
-	require.Equal(t, gasConsumed2, topLevel2,
-		"with alignment off, topLevel must equal gasConsumed for the same program")
-	const createSchedGas = uint64(4 * params.WarmStorageReadCostEIP2929)
-	createDynamic := topLevel2 - topLevelDelta + createSchedGas
-	require.Equal(t, gasConsumed-createDynamic+createSchedGas, topLevelDelta,
-		"aligned topLevel must equal gasConsumed minus CREATE dynamic gas plus schedulerAccountingGas")
-	require.Greater(t, topLevelDelta, uint64(0),
-		"CREATE scheduler delta must be positive")
-}
-
-// TestAlignSchedulerGasOffMatchesConsensusGasForStateWrite verifies the default
-// (knob-off) behavior: the executionWriteOp branch is dormant, so SSTORE and
+// TestTopLevelGasProgressForSSTOREMatchesConsensusGas verifies that SSTORE and
 // other state-write opcodes charge their full consensus dynamic cost via
 // Contract.UseGas. As a result topLevelGasConsumed must exactly equal the
 // consensus gas consumed by the call — i.e. the scheduler clock during
 // execution mirrors the gas that ends up in the receipt's GasUsed.
-func TestAlignSchedulerGasOffMatchesConsensusGasForStateWrite(t *testing.T) {
-	require.Falsef(t, AlignSchedulerGasWithExecutionTime,
-		"this test exercises the default-off behavior; do not flip the knob")
-
-	// PUSH1 1, PUSH1 0, SSTORE, STOP — same code as the knob-on test so we
-	// can compare the two branches against the same workload.
+func TestTopLevelGasProgressForSSTOREMatchesConsensusGas(t *testing.T) {
+	// PUSH1 1, PUSH1 0, SSTORE, STOP — sets storage[0] = 1.
 	code := []byte{0x60, 0x01, 0x60, 0x00, 0x55, 0x00}
 	statedb, evm, caller, contractAddr := newTestEVMWithCode(t, code, nil)
 	statedb.AddAddressToAccessList(caller)
@@ -957,5 +821,5 @@ func TestAlignSchedulerGasOffMatchesConsensusGasForStateWrite(t *testing.T) {
 	gasConsumed := gasLimit - leftOverGas
 	topLevelDelta := evm.TopLevelGasConsumed() - startConsumed
 	require.Equal(t, gasConsumed, topLevelDelta,
-		"with AlignSchedulerGasWithExecutionTime=false, scheduler delta must equal consensus gas consumed (matches receipt GasUsed)")
+		"scheduler delta must equal consensus gas consumed (matches receipt GasUsed)")
 }

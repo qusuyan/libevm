@@ -34,20 +34,6 @@ type operation struct {
 	execute     executionFunc
 	constantGas uint64
 	dynamicGas  gasFunc
-	// schedulerAccountingGas is the state-independent substitute for this
-	// opcode's dynamic gas portion, used by parallel-execution schedulers to
-	// approximate worker progress during validation and commit. The total
-	// scheduler-accounting cost for an opcode is:
-	//   constantGas + schedulerAccountingGas
-	schedulerAccountingGas uint64
-	// executionWriteOp marks state-write opcodes (SSTORE, CREATE, CREATE2,
-	// SELFDESTRUCT) whose dynamic gas includes later trie/root work that is
-	// not part of block execution. When true, the interpreter charges only
-	// schedulerAccountingGas (not the full dynamic cost) to topLevelGasConsumed,
-	// keeping the execution-phase scheduler clock free of deferred commit costs.
-	// Consensus gas accounting (contract.Gas, receipts, block admission) is
-	// unchanged.
-	executionWriteOp bool
 	// minStack tells how many stack items are required
 	minStack int
 	// maxStack specifies the max length the stack can have for this operation
@@ -181,14 +167,12 @@ func newConstantinopleInstructionSet() JumpTable {
 		maxStack:    maxStack(1, 1),
 	}
 	instructionSet[CREATE2] = &operation{
-		execute:                opCreate2,
-		constantGas:            params.Create2Gas,
-		schedulerAccountingGas: 4 * params.SloadGasFrontier,
-		dynamicGas:             gasCreate2,
-		executionWriteOp:       true,
-		minStack:               minStack(4, 1),
-		maxStack:               maxStack(4, 1),
-		memorySize:             memoryCreate2,
+		execute:     opCreate2,
+		constantGas: params.Create2Gas,
+		dynamicGas:  gasCreate2,
+		minStack:    minStack(4, 1),
+		maxStack:    maxStack(4, 1),
+		memorySize:  memoryCreate2,
 	}
 	return validate(instructionSet)
 }
@@ -571,12 +555,10 @@ func newFrontierInstructionSet() JumpTable {
 			maxStack:    maxStack(1, 1),
 		},
 		SSTORE: {
-			execute:                opSstore,
-			dynamicGas:             gasSStore,
-			schedulerAccountingGas: 4 * params.SloadGasFrontier,
-			executionWriteOp:       true,
-			minStack:               minStack(2, 0),
-			maxStack:               maxStack(2, 0),
+			execute:    opSstore,
+			dynamicGas: gasSStore,
+			minStack:   minStack(2, 0),
+			maxStack:   maxStack(2, 0),
 		},
 		JUMP: {
 			execute:     opJump,
@@ -999,54 +981,47 @@ func newFrontierInstructionSet() JumpTable {
 			maxStack:    maxSwapStack(17),
 		},
 		LOG0: {
-			execute:                makeLog(0),
-			dynamicGas:             makeGasLog(0),
-			schedulerAccountingGas: params.LogGas,
-			minStack:               minStack(2, 0),
-			maxStack:               maxStack(2, 0),
-			memorySize:             memoryLog,
+			execute:    makeLog(0),
+			dynamicGas: makeGasLog(0),
+			minStack:   minStack(2, 0),
+			maxStack:   maxStack(2, 0),
+			memorySize: memoryLog,
 		},
 		LOG1: {
-			execute:                makeLog(1),
-			dynamicGas:             makeGasLog(1),
-			schedulerAccountingGas: params.LogGas + params.LogTopicGas,
-			minStack:               minStack(3, 0),
-			maxStack:               maxStack(3, 0),
-			memorySize:             memoryLog,
+			execute:    makeLog(1),
+			dynamicGas: makeGasLog(1),
+			minStack:   minStack(3, 0),
+			maxStack:   maxStack(3, 0),
+			memorySize: memoryLog,
 		},
 		LOG2: {
-			execute:                makeLog(2),
-			dynamicGas:             makeGasLog(2),
-			schedulerAccountingGas: params.LogGas + 2*params.LogTopicGas,
-			minStack:               minStack(4, 0),
-			maxStack:               maxStack(4, 0),
-			memorySize:             memoryLog,
+			execute:    makeLog(2),
+			dynamicGas: makeGasLog(2),
+			minStack:   minStack(4, 0),
+			maxStack:   maxStack(4, 0),
+			memorySize: memoryLog,
 		},
 		LOG3: {
-			execute:                makeLog(3),
-			dynamicGas:             makeGasLog(3),
-			schedulerAccountingGas: params.LogGas + 3*params.LogTopicGas,
-			minStack:               minStack(5, 0),
-			maxStack:               maxStack(5, 0),
-			memorySize:             memoryLog,
+			execute:    makeLog(3),
+			dynamicGas: makeGasLog(3),
+			minStack:   minStack(5, 0),
+			maxStack:   maxStack(5, 0),
+			memorySize: memoryLog,
 		},
 		LOG4: {
-			execute:                makeLog(4),
-			dynamicGas:             makeGasLog(4),
-			schedulerAccountingGas: params.LogGas + 4*params.LogTopicGas,
-			minStack:               minStack(6, 0),
-			maxStack:               maxStack(6, 0),
-			memorySize:             memoryLog,
+			execute:    makeLog(4),
+			dynamicGas: makeGasLog(4),
+			minStack:   minStack(6, 0),
+			maxStack:   maxStack(6, 0),
+			memorySize: memoryLog,
 		},
 		CREATE: {
-			execute:                opCreate,
-			constantGas:            params.CreateGas,
-			dynamicGas:             gasCreate,
-			schedulerAccountingGas: 4 * params.SloadGasFrontier,
-			executionWriteOp:       true,
-			minStack:               minStack(3, 1),
-			maxStack:               maxStack(3, 1),
-			memorySize:             memoryCreate,
+			execute:     opCreate,
+			constantGas: params.CreateGas,
+			dynamicGas:  gasCreate,
+			minStack:    minStack(3, 1),
+			maxStack:    maxStack(3, 1),
+			memorySize:  memoryCreate,
 		},
 		CALL: {
 			execute:     opCall,
@@ -1072,12 +1047,10 @@ func newFrontierInstructionSet() JumpTable {
 			memorySize: memoryReturn,
 		},
 		SELFDESTRUCT: {
-			execute:                opSelfdestruct,
-			dynamicGas:             gasSelfdestruct,
-			schedulerAccountingGas: 4 * params.SloadGasFrontier,
-			executionWriteOp:       true,
-			minStack:               minStack(1, 0),
-			maxStack:               maxStack(1, 0),
+			execute:    opSelfdestruct,
+			dynamicGas: gasSelfdestruct,
+			minStack:   minStack(1, 0),
+			maxStack:   maxStack(1, 0),
 		},
 	}
 
